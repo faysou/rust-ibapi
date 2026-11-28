@@ -488,6 +488,7 @@ fn is_unsent_only_for_errors_raised_before_a_write() {
         (tws_error_notice(201, "Order rejected"), false),
         (protobuf_decode_error(), false),
         (partially_sent(Error::ConnectionReset), false),
+        (bars_between(Error::InvalidArgument("second page".into())), false),
     ];
 
     for (error, unsent) in cases {
