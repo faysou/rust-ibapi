@@ -401,7 +401,10 @@ pub(crate) async fn historical_ticks<T: TickDecoder<T> + Send + 'static>(
         // Dropping the subscription before the `done` frame, on any error
         // below or with the future, sends TWS's cancel; after it, nothing is
         // sent.
-        let mut subscription = builder.send::<TickFrame<T>>(request).await?;
+        let mut subscription = request_helpers::send_with_deadline(client, deadline, |admission| {
+            Ok(builder.send_capped_before::<TickFrame<T>>(request, None, admission))
+        })
+        .await?;
 
         let mut ticks = Vec::new();
         loop {
