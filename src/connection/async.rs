@@ -2,18 +2,19 @@
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use log::{debug, info};
 use tokio::sync::{broadcast, Mutex};
 
 use super::common::{
-    parse_handshake_ack, parse_raw_message, require_protobuf_support, startup_stall_error, AccountInfo, ConnectionConfig, ConnectionHandler,
-    ConnectionProtocol, StartupCallback, StartupHandshakeContext, MAX_ACCOUNT_INFO_ATTEMPTS, STARTUP_STALL,
+    parse_handshake_ack, parse_raw_message, require_protobuf_support, startup_stall_error, AccountInfo, ConnectRetry, ConnectionConfig,
+    ConnectionHandler, ConnectionProtocol, StartupCallback, StartupHandshakeContext, MAX_ACCOUNT_INFO_ATTEMPTS, PAPER_DISCLAIMER_CODE, STARTUP_STALL,
 };
 use super::ConnectionMetadata;
 use crate::errors::Error;
 use crate::messages::{encode_raw_length, Notice, ResponseMessage};
-use crate::transport::common::{FibonacciBackoff, MAX_RECONNECT_ATTEMPTS};
+use crate::transport::common::{FibonacciBackoff, MAX_RECONNECT_ATTEMPTS, RECONNECT_BACKOFF_MAX_SECS};
 use crate::transport::r#async::{AsyncSocket, AsyncStream, NoticeBroadcaster, ShutdownSignal, WriteAdmission};
 use crate::transport::recorder::MessageRecorder;
 
@@ -71,6 +72,40 @@ impl AsyncConnection<AsyncSocket> {
         connection.max_reconnect_attempts = config.max_reconnect_attempts;
         connection.establish_connection().await?;
         Ok(connection)
+    }
+
+    /// [`connect`](Self::connect), tried again while TWS turns it away as it
+    /// does while starting up, with attempts starting for up to `retry_for`;
+    /// see [`ConnectRetry`]. Each attempt runs to its own limits.
+    pub(crate) async fn connect_retrying(
+        config: ConnectionConfig,
+        notice_sender: broadcast::Sender<Notice>,
+        retry_for: Option<Duration>,
+    ) -> Result<Self, Error> {
+        let Some(budget) = retry_for else {
+            return Self::connect(config, notice_sender).await;
+        };
+        let mut notices = notice_sender.subscribe();
+        let started = tokio::time::Instant::now();
+        let mut retry = ConnectRetry::new(budget);
+        loop {
+            let error = match Self::connect(config.clone(), notice_sender.clone()).await {
+                Ok(connection) => return Ok(connection),
+                Err(e) => e,
+            };
+            let disclaimer = std::iter::from_fn(|| match notices.try_recv() {
+                Ok(notice) => Some(Some(notice)),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => Some(None),
+                Err(_) => None,
+            })
+            .flatten()
+            .filter(|notice| notice.code == PAPER_DISCLAIMER_CODE)
+            .last();
+            let message = error.to_string();
+            let delay = retry.delay(error, disclaimer, started.elapsed())?;
+            info!("connect failed: {message}; retrying in {delay:?}");
+            tokio::time::sleep(delay).await;
+        }
     }
 }
 
@@ -157,7 +192,7 @@ impl<S: AsyncStream> AsyncConnection<S> {
     /// connector has no OS connect timeout behind it, so a dropped client
     /// must not leave the dispatcher parked inside one.
     pub async fn reconnect(&self) -> Result<(), Error> {
-        let mut backoff = FibonacciBackoff::new(30);
+        let mut backoff = FibonacciBackoff::new(RECONNECT_BACKOFF_MAX_SECS);
         let mut last_error = None;
 
         let mut attempt: u32 = 0;
