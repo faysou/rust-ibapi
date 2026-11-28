@@ -77,10 +77,67 @@ Positions, PnL and account updates by model. End-marker behavior for account str
 - `positions()` ends a subscription that is still waiting for its `PositionEnd` on a 2151, with
   `Err(Error::Notice)`. A subscription that already has its `PositionEnd` yields the 2151 as a
   `Notice` and stays open (`PositionUpdate::notice_fails_initial_batch`).
+- A request-less 2151 retires outstanding positions replies in the client's count, since TWS
+  sent nothing more for the request it answered: one for each subscription it ends, and one
+  when it ends none (`UnansweredReplies::refused`).
 - **Not probed:** two positions requests pending at once (one 2151 or one each), including one
-  still mid-dump when a newer request draws the 2151, which `positions()` also ends; whether a
-  request sent after the 1102 completes on a client whose earlier request got 2151;
-  `positions_multi` (which has a request id) during an outage.
+  still mid-dump when a newer request draws the 2151, which `positions()` also ends. ASSUMED:
+  one 2151 per positions request. The count relies on it only for a request whose subscription
+  was cancelled or dropped, whose reply only a 2151 of its own retires; a single 2151 for
+  several requests would leave that reply counted, and later positions requests wait until a
+  reconnect. Probe: two positions requests sent during an internet cut, counting the 2151s.
+- **Not probed:** whether a `PositionEnd` for a request that drew 2151 can still arrive later
+  than the 1554 s watched (ASSUMED that none does; probe: `positions_cancel_and_outage
+  --outage`); whether a request sent after the 1102 completes on a client whose earlier request
+  got 2151; `positions_multi` (which has a request id) during an outage.
+
+### `cancelPositions` does not stop the reply it cancels
+
+*Live 2026-11-28 15:55-15:58 UTC weekend, paper TWS, server 223, one client, 4 open positions;
+three runs; #1312.*
+
+- `reqPositions`, then `cancelPositions` written 91, 95, and 149 microseconds after it. In the
+  runs at 95 and 149 microseconds, all 5 frames of the reply, 4 `Position` and `PositionEnd`,
+  arrived after the cancel. The run at 91 microseconds logged below trace level, where the
+  client reports a frame no subscription reads, so it could not show those frames. A baseline
+  request on the same client got its 4 positions and `PositionEnd` within 2 ms.
+- A `reqPositions` written right after the cancel got 5 frames within 1 ms and ended. A client
+  that had uncounted the cancelled request handed it the cancelled request's 5 frames, and its
+  own 5 then arrived with no subscription to read them:
+
+  ```text
+  15:57:27.690 TRACE ibapi::transport::r#async::registry: no shared subscription for RequestPositions
+  ```
+
+- So a cancelled positions request stays counted until its `PositionEnd` (or a 2151, or a
+  reset), and the next request passes over its reply.
+- **Not probed:** a cancel sent after some `Position` frames arrived; a cancel with a busier
+  account whose reply takes longer than the cancel's round trip; IB Gateway.
+
+### Account streams across an internet outage
+
+*Live 2026-11-25 and 2026-11-26, paper TWS, server 223; Wi-Fi off for 15 s, 2 min, 6 min and
+20 min, router uplink unplugged for 2 min; #1300.*
+
+- Account summary, positions and PnL resumed on the same subscription with no action. Positions
+  re-sent the 4 open positions, no `PositionEnd`, 2.0 to 3.3 s before the 1102; account summary
+  pushed 0.1 to 1.9 s after it.
+- PnL pushed twice during the 6-minute outage. At restore one client's stream carried one value
+  far off (unrealized -63,090 between values near -86,000); a `reqPnL` sent at restore first
+  answered all zeros.
+- 2026-11-26: at the restore every PnL stream, old or new, carried one item with all values zero,
+  then normal values within 1 s (2 of 2 runs). Skip a lone zero item after the 1102:
+
+  ```text
+  12:34:01.191 [pnl/raw] data n=1 last=daily=Some(0.0) unrealized=Some(0.0) realized=Some(0.0)
+  12:34:02.192 [pnl/raw] data n=1 last=daily=Some(16966.52181) unrealized=Some(-21835.02651958752) realized=Some(-227.25718285)
+  ```
+
+- `reqAccountUpdates` resumed on the same subscription 2.1 s before the 1102, positions 2.2 s
+  before it, account summary 0.1 s after it.
+- A `reqPositions` sent after the 1100: see
+  [A positions request during an internet outage gets 2151, then nothing](#a-positions-request-during-an-internet-outage-gets-2151-then-nothing).
+- **Not probed:** model variants; a positions change during the outage.
 
 ### Exchange on positions, executions and order echoes
 
@@ -109,3 +166,34 @@ Positions, PnL and account updates by model. End-marker behavior for account str
   not re-probed (no stock fills placed).
 - **Not probed:** positions in non-US contracts (none held); a stock whose primary listing is
   not its usual SMART destination.
+
+### A second `reqAccountUpdates` for the subscribed account draws no reply unless unsubscribed first
+
+*Live 2026-11-25 10:20-10:28 UTC off-hours, paper TWS, server 223, single account, sync.*
+
+- `reqAccountUpdates(true, account)` gets the initial dump: 242 `AccountValue`, 12
+  `PortfolioValue`, 13 `AccountUpdateTime`, then `AccountDownloadEnd`.
+- The same request again on the same connection while the first is live, after its
+  `AccountDownloadEnd`: no frame in the next 6 s. Two written back to back (the second before
+  the first dump ends): one dump only.
+- `reqAccountUpdates(false)` then `true` back to back while subscribed: TWS sends a request-less
+  2100 "API client has been unsubscribed from account data.", then the full dump again with its
+  `AccountDownloadEnd` (same counts). Written right after the first `true`, before its dump
+  ended: two full dumps, each with its end marker.
+- `false`, a 5 s wait, then `true`: 2100, nothing during the wait, then the full dump.
+- `true` for another account code (`DU0000000`) while subscribed: no frame and no error; `true`
+  for the subscribed account after it: no frame either, so TWS still counted that account as
+  subscribed.
+- So a second `account_updates` caller for the same account is sent as `false` then `true`;
+  the dump that follows reaches every subscription of the account. Live with that change, the
+  first caller read 242 / 12 / 13 and `End`, the second caller the same 100 ms after its
+  request, and the first caller the dump and `End` again.
+- Follow-up (*live 2026-11-26 23:59 UTC, paper TWS, server 223, single account*): the last
+  subscriber's cancel sends an explicit `subscribe=false` with the account field omitted.
+  Sending `true` then that cancel before reading produced the initial dump and
+  `AccountDownloadEnd`, followed by 2100. A replacement `true` produced a second complete dump
+  whether it was sent immediately after the cancel or after a 3 s wait. The named unsubscribe
+  used for replay also produced the first end marker before 2100 and the second dump afterward.
+- **Not probed:** updates for the subscribed account after the other-account request (the
+  account has no second account to switch to, and no change happened in the window), an FA
+  account, RTH, or an unsubscribe while a dump is stalled.
