@@ -174,3 +174,13 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
 - **Run on paper TWS:** disable "Enable ActiveX and Socket Clients" and connect; then connect from
   a host missing from "Trusted IPs" (TWS asks, or refuses); record the error each gives.
 - **When:** a weekend is fine.
+
+### Cancel from a new connection an order filled on an earlier one (TWS and Gateway), and on Gateway one cancelled on an earlier one
+
+- **Rows:** cancel replies: 10147 is `NotFound`, not "never created".
+- **Run on paper TWS and IB Gateway:** fill 20,000 EUR.USD, flatten it, reconnect with the same
+  client id, and cancel the filled order: 10148 "state: Filled" or 10147? On IB Gateway, also
+  cancel a cancelled order from a new connection; on TWS that drew 10148
+  ([cancel from a new connection](wire-facts/orders.md#cancel-from-a-new-connection-of-an-order-finished-on-an-earlier-one)).
+  Also cancel a working order from another client id: 10147, as for a held order?
+- **When:** needs FX open.

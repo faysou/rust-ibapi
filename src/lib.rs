@@ -236,7 +236,7 @@ pub use transport::link_state::{LinkState, TwsLink};
 pub(crate) use messages::ToField;
 
 #[doc(inline)]
-pub use messages::{ConnectivityStatus, DataFarm, DataFarmKind, IncomingMessages, Notice, NoticeCategory, OutgoingMessages};
+pub use messages::{CancelReply, ConnectivityStatus, DataFarm, DataFarmKind, IncomingMessages, Notice, NoticeCategory, OutgoingMessages};
 
 #[doc(inline)]
 pub use messages::{
