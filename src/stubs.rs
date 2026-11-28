@@ -626,9 +626,9 @@ impl AsyncMessageBus for MessageBusStub {
         _account: &AccountId,
         message: Vec<u8>,
         _unsubscribe: Vec<u8>,
-        admission: &crate::transport::r#async::AccountAdmission,
+        admission: &crate::transport::r#async::WriteAdmission,
     ) -> Result<AsyncInternalSubscription, Error> {
-        admission.check()?;
+        admission.ensure_open()?;
         AsyncMessageBus::send_shared_request(self, OutgoingMessages::RequestAccountData, message).await
     }
 
