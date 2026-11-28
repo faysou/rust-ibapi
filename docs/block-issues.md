@@ -10,6 +10,7 @@ links from commits, PRs and code comments still lead somewhere.
 
 - [HistoricalDataEnd timestamp renderings](#historicaldataend-timestamp-renderings-904) (#904): needs a raw capture of a new rendering
 - [Preset attached orders: child lifecycle](#preset-attached-orders-child-lifecycle-905) (#905): needs order presets defined on the paper account
+- [State machines: open assumptions](#state-machines-open-assumptions): needs live runs of the probes below
 
 ## HistoricalDataEnd timestamp renderings (#904)
 
@@ -69,3 +70,35 @@ Define stock presets with an attached stop-loss and profit-taker in TWS (Global 
 ### Harness
 
 Rebuild the probe as a temporary `#[ignore]`d in-crate async test: open `order_update_stream()`, place a far-from-market parent via `.preset_stop_loss().preset_profit_taker().submit()`, print every item for ~6 s, cancel the parent, print again, then cancel the child ids.
+
+## State machines: open assumptions
+
+**Unblocked by:** a live run of each probe below, recorded in `docs/wire-facts/`.
+
+A row of a table in [`docs/state-machines.md`](state-machines.md) that rests on an assumption
+carries `ASSUMED:` and links to its probe here, and a test fails when the probe has no heading
+here. When a probe runs, record the wire fact, point the rows at its heading, and delete the probe.
+
+### An outage that ends in 1101
+
+- **Rows:** resubscribe: a 1101 cancels the request and reopens it.
+- **Run on paper TWS:** keep market data, depth and keep-up-to-date bars open. Cut the network
+  long enough for TWS to drop the farms (longer than 20 minutes, or across IB's server reset), then
+  restore it. Record whether TWS sends 1101 rather than 1102, whether the old request ids resume,
+  and what a cancel of one draws.
+- **When:** needs an outage, on a weekday, so the streams can resume.
+
+### A 10182 with no historical-data farm reported down
+
+- **Rows:** resubscribe: wait 30 s after such a 10182.
+- **Run on paper TWS:** during the outage runs, record each 10182 with the HMDS farm notices
+  before it.
+- **When:** needs an outage.
+
+### 2107 on a historical-data farm that reported broken
+
+- **Rows:** resubscribe: reopen unconfirmed after an inactive farm.
+- **Run on paper TWS:** make one historical request so an HMDS farm is active, cut the network
+  until 2105 arrives, restore it, and record whether the farm reports 2106 or 2107. Separately,
+  idle 30 minutes after one historical request and watch for 2107.
+- **When:** needs an outage; a weekend is fine.
