@@ -8,6 +8,7 @@ use std::fmt;
 use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,8 +24,9 @@ use crate::transport::common::validate_frame_length;
 use crate::transport::r#async::ShutdownSignal;
 use crate::transport::raw_capture::RawFrameTap;
 
+/// The caller can abandon the operation before the writer accepts its first byte.
 pub(crate) struct WriteAdmission {
-    deadline: Instant,
+    deadline: Option<Instant>,
     cancelled: watch::Receiver<bool>,
 }
 
@@ -38,11 +40,19 @@ impl Drop for CancelWrite {
 
 impl WriteAdmission {
     pub(crate) fn new(deadline: Instant) -> (Self, CancelWrite) {
+        Self::with_deadline(Some(deadline))
+    }
+
+    pub(crate) fn without_deadline() -> (Self, CancelWrite) {
+        Self::with_deadline(None)
+    }
+
+    fn with_deadline(deadline: Option<Instant>) -> (Self, CancelWrite) {
         let (cancel, cancelled) = watch::channel(false);
         (Self { deadline, cancelled }, CancelWrite(cancel))
     }
 
-    pub(super) fn deadline(&self) -> Instant {
+    pub(super) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
 
@@ -52,16 +62,22 @@ impl WriteAdmission {
 
     pub(super) async fn stopped(&self) -> Error {
         let mut cancelled = self.cancelled.clone();
+        let deadline = async {
+            match self.deadline {
+                Some(deadline) => sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
-            () = sleep_until(self.deadline) => Error::Timeout,
+            () = deadline => Error::Timeout,
             _ = cancelled.wait_for(|cancelled| *cancelled) => Error::Cancelled,
         }
     }
 
     fn open(&self) -> Result<watch::Ref<'_, bool>, Error> {
         let cancelled = self.cancelled.borrow();
-        if Instant::now() >= self.deadline {
+        if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Error::Timeout);
         }
         if *cancelled {
@@ -75,13 +91,18 @@ impl WriteAdmission {
 pub(crate) trait AsyncIo {
     async fn read_message(&self) -> Result<Vec<u8>, Error>;
     /// Write `buf` whole. A caller dropped before any byte is written sends
-    /// nothing. A write that stops partway (its caller dropped, or a failure)
-    /// leaves the connection unusable, since TWS would read any later frame
-    /// from the middle of the cut-off one: later writes must fail, and reads
-    /// must fail with a connection-lost error (pending ones included), because
-    /// only a read error makes the dispatcher reconnect. `reconnect` clears it.
-    /// Admission stops an abandoned or expired write before any byte is accepted.
+    /// nothing. An unfinished write that handed any bytes to the writer
+    /// breaks the connection, including an unfinished flush. A buffered
+    /// writer may have sent only part of the frame to its peer.
     async fn write_all(&self, buf: &[u8], admission: Option<&WriteAdmission>) -> Result<(), Error>;
+    async fn write_all_tracked(&self, buf: &[u8], started: &AtomicBool, admission: Option<&WriteAdmission>) -> Result<(), Error> {
+        if let Some(admission) = admission {
+            admission.ensure_open()?;
+        }
+        self.write_all(buf, admission).await?;
+        started.store(true, Ordering::Relaxed);
+        Ok(())
+    }
     /// Release the physical stream, even while owners still hold it: pending
     /// and later reads and writes fail with [`Error::Shutdown`], and
     /// `reconnect` refuses. Idempotent.
@@ -287,22 +308,25 @@ impl AsyncSocket {
     }
 }
 
-/// How much of a frame `write_all` has handed to the socket. Dropped partway,
-/// with its caller cancelled or after a failed write, it breaks the connection:
-/// the wire now ends mid-frame, and the next frame would be misread from there.
+/// Tracks bytes accepted by the writer before its flush succeeds.
 struct FrameProgress<'a> {
     socket: &'a AsyncSocket,
     len: usize,
     /// The bytes not yet written; `write_all_buf` advances it as it goes,
     /// cancelled or not.
     remaining: &'a [u8],
+    started: &'a AtomicBool,
+    flushed: bool,
 }
 
 impl Drop for FrameProgress<'_> {
     fn drop(&mut self) {
         let written = self.len - self.remaining.len();
-        if written > 0 && !self.remaining.is_empty() {
-            warn!("write stopped after {written} of {} bytes; resetting the connection", self.len);
+        if written > 0 {
+            self.started.store(true, Ordering::Relaxed);
+        }
+        if written > 0 && !self.flushed {
+            warn!("write stopped before flushing {written} of {} bytes; resetting the connection", self.len);
             self.socket.set_state(SocketState::Broken);
         }
     }
@@ -341,6 +365,10 @@ impl AsyncIo for AsyncSocket {
     }
 
     async fn write_all(&self, buf: &[u8], admission: Option<&WriteAdmission>) -> Result<(), Error> {
+        self.write_all_tracked(buf, &AtomicBool::new(false), admission).await
+    }
+
+    async fn write_all_tracked(&self, buf: &[u8], started: &AtomicBool, admission: Option<&WriteAdmission>) -> Result<(), Error> {
         let mut writer = match admission {
             Some(admission) => tokio::select! {
                 biased;
@@ -356,6 +384,8 @@ impl AsyncIo for AsyncSocket {
             socket: self,
             len: buf.len(),
             remaining: buf,
+            started,
+            flushed: false,
         };
         // Biased: a break or close landing after `open_half` still fails
         // before the write sends a byte. Later, `close` wakes a backpressured
@@ -386,6 +416,7 @@ impl AsyncIo for AsyncSocket {
                 }
                 writer.write_all_buf(&mut progress.remaining).await?;
                 writer.flush().await?;
+                progress.flushed = true;
                 Ok(())
             } => result,
         }
