@@ -47,6 +47,13 @@ fn error_display() {
         (Error::Cancelled, "Cancelled"),
         (Error::Shutdown, "Shutdown"),
         (Error::UnexpectedEndOfStream, "UnexpectedEndOfStream"),
+        (
+            Error::UnexpectedTickKind {
+                requested: WhatToShow::Trades,
+                received: WhatToShow::MidPoint,
+            },
+            "historical ticks requested as TRADES, but TWS answered with MIDPOINT ticks",
+        ),
         (Error::Timeout, "timed out before the request ended"),
         (
             Error::BufferLimitExceeded { limit: 5 },
@@ -282,6 +289,10 @@ fn clone_preserves_payloaded_variants() {
         Error::BufferLimitExceeded { limit: 5 },
         Error::OrderIdInRequestRange { order_id: 7 },
         partially_sent(Error::ConnectionReset),
+        Error::UnexpectedTickKind {
+            requested: WhatToShow::BidAsk,
+            received: WhatToShow::Trades,
+        },
     ];
 
     for original in originals {
@@ -464,6 +475,13 @@ fn is_unsent_only_for_errors_raised_before_a_write() {
         (Error::unexpected_response(&response), false),
         (Error::unexpected_wire_format(&response), false),
         (Error::UnexpectedEndOfStream, false),
+        (
+            Error::UnexpectedTickKind {
+                requested: WhatToShow::Trades,
+                received: WhatToShow::MidPoint,
+            },
+            false,
+        ),
         (Error::Timeout, false),
         (Error::BufferLimitExceeded { limit: 5 }, false),
         (Error::InvalidFrame("short".into()), false),
