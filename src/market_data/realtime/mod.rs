@@ -20,7 +20,8 @@ use crate::common::error_helpers;
 use crate::contracts::{OptionComputation, SecurityType};
 use crate::messages::{
     IncomingMessages, Notice, ResponseMessage, COMPETING_LIVE_SESSION_CODE, MARKET_DATA_DELAYED_NOT_ENABLED_CODE, MARKET_DATA_NOT_SUBSCRIBED_CODE,
-    MARKET_DEPTH_RESET_CODE, NO_SECURITY_DEFINITION_CODE, REALTIME_QUERY_INVALID_CODE, TICK_BY_TICK_FAILED_CODE,
+    MARKET_DATA_SUBSCRIPTION_REQUIRED_CODE, MARKET_DEPTH_RESET_CODE, NO_SECURITY_DEFINITION_CODE, REALTIME_QUERY_INVALID_CODE,
+    TICK_BY_TICK_FAILED_CODE,
 };
 use crate::subscriptions::{DecoderContext, StreamDecoder};
 use crate::Error;
@@ -66,9 +67,12 @@ impl StreamDecoder<TickBidAsk> for TickBidAsk {
         common::encoders::encode_cancel_tick_by_tick(request_id).map(Some)
     }
 
-    /// Live: after 200 or 10189 TWS answers the cancel with 300 (no such request).
+    /// Live: after 200, 10189 or 10089 TWS answers the cancel with 300 (no such request).
     fn rejection_ends_request(notice: &Notice, _context: &DecoderContext) -> bool {
-        matches!(notice.code, NO_SECURITY_DEFINITION_CODE | TICK_BY_TICK_FAILED_CODE)
+        matches!(
+            notice.code,
+            NO_SECURITY_DEFINITION_CODE | TICK_BY_TICK_FAILED_CODE | MARKET_DATA_SUBSCRIPTION_REQUIRED_CODE
+        )
     }
 }
 
@@ -87,9 +91,12 @@ impl StreamDecoder<TickMidpoint> for TickMidpoint {
         common::encoders::encode_cancel_tick_by_tick(request_id).map(Some)
     }
 
-    /// Live: after 200 or 10189 TWS answers the cancel with 300 (no such request).
+    /// Live: after 200, 10189 or 10089 TWS answers the cancel with 300 (no such request).
     fn rejection_ends_request(notice: &Notice, _context: &DecoderContext) -> bool {
-        matches!(notice.code, NO_SECURITY_DEFINITION_CODE | TICK_BY_TICK_FAILED_CODE)
+        matches!(
+            notice.code,
+            NO_SECURITY_DEFINITION_CODE | TICK_BY_TICK_FAILED_CODE | MARKET_DATA_SUBSCRIPTION_REQUIRED_CODE
+        )
     }
 }
 
@@ -151,11 +158,11 @@ impl StreamDecoder<Bar> for Bar {
         common::encoders::encode_cancel_realtime_bars(request_id).map(Some)
     }
 
-    /// Live: after 200, 354 or 420 TWS answers the cancel with 300 (no such request).
+    /// Live: after 200, 354, 420 or 10089 TWS answers the cancel with 300 (no such request).
     fn rejection_ends_request(notice: &Notice, _context: &DecoderContext) -> bool {
         matches!(
             notice.code,
-            NO_SECURITY_DEFINITION_CODE | MARKET_DATA_NOT_SUBSCRIBED_CODE | REALTIME_QUERY_INVALID_CODE
+            NO_SECURITY_DEFINITION_CODE | MARKET_DATA_NOT_SUBSCRIBED_CODE | REALTIME_QUERY_INVALID_CODE | MARKET_DATA_SUBSCRIPTION_REQUIRED_CODE
         )
     }
 }
@@ -175,9 +182,12 @@ impl StreamDecoder<TickLast> for TickLast {
         common::encoders::encode_cancel_tick_by_tick(request_id).map(Some)
     }
 
-    /// Live: after 200 or 10189 TWS answers the cancel with 300 (no such request).
+    /// Live: after 200, 10189 or 10089 TWS answers the cancel with 300 (no such request).
     fn rejection_ends_request(notice: &Notice, _context: &DecoderContext) -> bool {
-        matches!(notice.code, NO_SECURITY_DEFINITION_CODE | TICK_BY_TICK_FAILED_CODE)
+        matches!(
+            notice.code,
+            NO_SECURITY_DEFINITION_CODE | TICK_BY_TICK_FAILED_CODE | MARKET_DATA_SUBSCRIPTION_REQUIRED_CODE
+        )
     }
 }
 
@@ -307,6 +317,14 @@ pub struct Reroute {
 }
 
 /// How a [`MarketDepth`] / [`MarketDepthL2`] row changes the book.
+///
+/// On EUR.USD depth from IDEALPRO, rows behaved as fixed slots rather than a list that shifts:
+/// TWS inserted rows only at the end of a side, re-priced rows in place with `Update`, and almost
+/// always deleted the last row (17 of 1,327 deletes in a downstream recording hit a lower row). In
+/// that recording, shifting the rows after `position` on an insert or delete left a side unsorted
+/// after 31,049 operations, against 3,775 transient states for fixed slots. Other instruments and
+/// SMART depth were not probed (live: 2026-11-25, server 223;
+/// `docs/wire-facts/market-data.md#eurusd-depth-rows-are-fixed-positions`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DepthOperation {
     /// Insert a new row at `position`. Wire code `0`. Also the value when TWS omits the field.
@@ -314,7 +332,7 @@ pub enum DepthOperation {
     Insert,
     /// Update the row at `position`. Wire code `1`.
     Update,
-    /// Delete the row at `position`. Wire code `2`.
+    /// Delete the row at `position`. On EUR.USD depth TWS sent price and size 0. Wire code `2`.
     Delete,
     /// Operation code not modeled by this version of the API.
     Unknown(i32),
@@ -491,11 +509,14 @@ impl StreamDecoder<TickTypes> for TickTypes {
         common::encoders::encode_cancel_market_data(request_id).map(Some)
     }
 
-    /// Live: after 200, 354 or 10168 TWS answers the cancel with 300 (no such request).
+    /// Live: after 200, 354, 10168 or 10089 TWS answers the cancel with 300 (no such request).
     fn rejection_ends_request(notice: &Notice, _context: &DecoderContext) -> bool {
         matches!(
             notice.code,
-            NO_SECURITY_DEFINITION_CODE | MARKET_DATA_NOT_SUBSCRIBED_CODE | MARKET_DATA_DELAYED_NOT_ENABLED_CODE
+            NO_SECURITY_DEFINITION_CODE
+                | MARKET_DATA_NOT_SUBSCRIBED_CODE
+                | MARKET_DATA_DELAYED_NOT_ENABLED_CODE
+                | MARKET_DATA_SUBSCRIPTION_REQUIRED_CODE
         )
     }
 
