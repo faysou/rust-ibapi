@@ -2052,3 +2052,14 @@ still sends 10089 and the stream ends.
 `market_depth` also ends on 10089 now, with the same `Err(Error::Notice)`; it used to stay open
 after the notice with no rows. Its drop still writes the cancel, which TWS answers with 310: one
 AAPL `ISLAND` request was probed for depth, against 36 for the other request kinds.
+
+### 65. `TimeInForce` gains `Minutes`
+
+IB uses the time in force `Minutes` for cryptocurrency limit orders on PAXOS: an unfilled order
+is cancelled after 5 minutes. 5.x decoded it as `TimeInForce::Unknown("Minutes")`. It is now
+`TimeInForce::Minutes`, set by `OrderBuilder::minutes()`, and it encodes back to `Minutes`.
+
+The compiler finds an exhaustive `match` on `TimeInForce` that lacks the new arm. It doesn't catch
+a comparison or match against `Unknown("Minutes")`: that code still compiles and no longer
+matches. Serialized, `TimeInForce` is the wire string, so an `Order` with it writes `"Minutes"`
+and reads back as the new variant.
