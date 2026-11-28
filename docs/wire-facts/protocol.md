@@ -143,8 +143,9 @@ requests; first run 2026-11-25 09:57-10:01 UTC off-hours, same server.*
   market data requires additional subscription for API ... Delayed market data is available",
   then nothing for 12-15 s: no ticks, no TickSnapshotEnd. A cancel afterwards drew 300 every
   time, so TWS had already ended the request.
-- The client classifies 10089 as a data advisory (`DATA_ADVISORY_CODES`), so the stream stays
-  open and its drop still sends the cancel.
+- The client classifies 10089 as an error: the stream ends, and dropping a market data,
+  realtime bars or tick-by-tick stream after it sends no cancel (see
+  [Market data type and permission notices](market-data.md#market-data-type-and-permission-notices)).
 - With market data type delayed (3) or delayed-frozen (4), the same requests drew 10167 and
   delayed ticks; frozen (2) drew 10168.
 - **Not probed:** RTH, and an account with delayed data enabled for the API.
