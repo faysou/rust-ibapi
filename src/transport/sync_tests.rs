@@ -6166,3 +6166,32 @@ fn sleep_ends_at_shutdown() {
 
     assert!(matches!(result, Err(Error::Shutdown)), "got {result:?}");
 }
+
+/// A request-id route registered before a reset is refused if its write comes after it: the
+/// reset already failed the route, so a request written into the new session would draw a
+/// reply no subscription reads. Here the write waits on the rate limiter (half a second)
+/// while the reset runs. (An order route is registered under the session gate at write time,
+/// so it has no such window.)
+#[test]
+fn route_registered_before_a_reset_is_not_written_after_it() {
+    const MARKER: &[u8] = b"request-across-reset";
+
+    // Burst of 1, then one every 500 ms: the first send spends it.
+    let limiter = crate::RateLimiter::per_second(2);
+    let (stream, bus) = rate_limited_bus(&limiter);
+    bus.send_message(b"spends-the-burst").unwrap();
+
+    let sent = std::thread::scope(|scope| {
+        let sender = scope.spawn(|| bus.send_request(RequestId::nth(100), MARKER).map(|_| ()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while bus.requests.len() == 0 {
+            assert!(Instant::now() < deadline, "the route was never registered");
+            std::thread::yield_now();
+        }
+        bus.reset();
+        sender.join().unwrap()
+    });
+
+    assert!(matches!(sent, Err(Error::ConnectionReset)), "got {sent:?}");
+    assert_eq!(count_frames(&stream.captured(), MARKER), 0);
+}

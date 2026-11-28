@@ -5594,3 +5594,31 @@ async fn sleep_ends_at_shutdown() {
 
     assert!(matches!(result, Err(Error::Shutdown)), "got {result:?}");
 }
+
+/// A request-id route registered before a reset is refused if its write comes after it: the
+/// reset already failed the route, so a request written into the new session would draw a
+/// reply no subscription reads. Here the write waits on the rate limiter while the reset
+/// runs. (An order route is registered under the session gate at write time, so it has no
+/// such window.)
+#[tokio::test(start_paused = true)]
+async fn route_registered_before_a_reset_is_not_written_after_it() {
+    const MARKER: &[u8] = b"request-across-reset";
+
+    let (stream, bus) = make_bus();
+    // Burst of 1, then one a second: the first send spends it.
+    bus.set_rate_limiter(crate::RateLimiter::per_second(1));
+    bus.send_message(b"spends-the-burst".to_vec()).await.unwrap();
+
+    let send = bus.send_request(RequestId::nth(100), MARKER.to_vec());
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        result = &mut send => panic!("the send should wait on the rate limiter, got {:?}", result.map(|_| ())),
+        () = tokio::task::yield_now() => {}
+    }
+    bus.reset_channels().await;
+    let sent = send.await.map(|_| ());
+
+    assert!(matches!(sent, Err(Error::ConnectionReset)), "got {sent:?}");
+    assert_eq!(count_frames(&stream.captured(), MARKER), 0);
+}

@@ -151,6 +151,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A request-id request or order (sync and async) whose route was registered before a reconnect and whose write was still waiting, for instance on the rate limiter, is refused with `Error::ConnectionReset` instead of being written into the new session. The reconnect had already ended its subscription, so TWS's reply reached nobody, and an order could be placed after its caller saw the request fail (#PR).
 - `ContractBuilder::build` accepts a future with no contract month, and an option or futures option with no strike, right or expiry, when a non-zero `contract_id` or a `local_symbol` identifies the contract; TWS resolves those. A contract named by symbol still needs them (#1353).
 - `Client::account_summary_snapshots_resubscribing` cancels and replaces an invalidated account summary after TWS notice 1101, then yields that notice before the first fresh snapshot. Notice 1102 keeps the current request and its accumulated rows (#1346).
 - Dropping or cancelling a `historical_data(..).subscribe_with_updates()` subscription (`keepUpToDate`) that TWS refused with error 321 ("Source price not supported with live updates", for `ADJUSTED_LAST` or `AGGTRADES`) no longer sends a cancel. TWS had ended the request: nothing followed the 321 for 65 s, and TWS answered the cancel with error 366 "No historical data query found". A 162 still sends the cancel (#1291).
