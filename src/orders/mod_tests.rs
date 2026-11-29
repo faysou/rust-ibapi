@@ -738,3 +738,24 @@ fn utc_time_accessors_parse_only_the_utc_rendering() {
         assert_eq!(state.completed_time_utc(), expected, "OrderState::completed_time {text:?}");
     }
 }
+
+#[test]
+fn is_pending_is_exactly_a_fee_of_minus_one() {
+    let fees = [
+        (-1.0, true),
+        (-1.0000000000000002, false),
+        (-0.9999999999999999, false),
+        (1.0, false),
+        (0.0, false),
+        (-0.0, false),
+        (f64::NAN, false),
+        (f64::MIN, false),
+    ];
+    for (commission_and_fees, expected) in fees {
+        let report = CommissionAndFeesReport {
+            commission_and_fees,
+            ..Default::default()
+        };
+        assert_eq!(report.is_pending(), expected, "{commission_and_fees}");
+    }
+}
