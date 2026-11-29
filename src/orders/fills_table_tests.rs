@@ -1,3 +1,12 @@
+//! The tables of `FillMatcher` in `docs/state-machines.md`.
+//!
+//! The first table is one execution and its report, with no combo: every state of the id and every
+//! event is one row, and the test runs each pair through the real matcher. The second table is
+//! combo executions: sequences of arrivals on a real combo (the combo-level execution and two
+//! legs), each with what every call returns and where every id ends. Results are compared as text
+//! that names the returned fills, their legs, their commissions and the `Unpaired` bucket of each
+//! id, so a wrong id, fee or bucket fails.
+
 use super::*;
 use crate::common::state_machine::take_gaps;
 use crate::common::test_utils::spec_evidence;
@@ -5,33 +14,337 @@ use crate::contracts::{ComboLeg, Contract, SecurityType};
 use crate::orders::{Execution, OptionExerciseType};
 
 const MAX_WAIT: Duration = Duration::from_secs(5);
-const MEMORY: usize = 6;
-
-const PLAIN: &str = "0000e1a7.0001.01";
+const MEMORY: usize = 8;
 const PERM: i64 = 1290491156;
-const COMBO: &str = "0000e1a7.6b0717ad.01.01";
-const LEG: &str = "0000e1a7.6b0717ad.02.01";
-const LATER: &str = "0000e1a7.6b0717ad.02.02";
-const LEG_CONTRACT: i32 = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Id {
+    Plain,
+    Combo,
+    Leg1,
+    Leg2,
+    Revision,
+}
+
+const IDS: [Id; 5] = [Id::Plain, Id::Combo, Id::Leg1, Id::Leg2, Id::Revision];
+
+impl Id {
+    fn raw(self) -> &'static str {
+        match self {
+            Id::Plain => "0000e1a7.0001.01",
+            Id::Combo => "0000e1a7.6b0717ad.01.01",
+            Id::Leg1 => "0000e1a7.6b0717ad.02.01",
+            Id::Leg2 => "0000e1a7.6b0717ad.03.01",
+            Id::Revision => "0000e1a7.6b0717ad.02.02",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Id::Plain => "e1",
+            Id::Combo => "combo",
+            Id::Leg1 => "leg 1",
+            Id::Leg2 => "leg 2",
+            Id::Revision => "leg 1 revision",
+        }
+    }
+
+    fn fee(self) -> f64 {
+        match self {
+            Id::Plain => 1.25,
+            Id::Combo => 0.5,
+            Id::Leg1 => 2.0,
+            Id::Leg2 => 3.0,
+            Id::Revision => 2.5,
+        }
+    }
+
+    fn contract_id(self) -> i32 {
+        match self {
+            Id::Plain | Id::Leg1 | Id::Revision => 100,
+            Id::Leg2 => 200,
+            Id::Combo => 300,
+        }
+    }
+
+    fn of(execution_id: &str) -> Id {
+        *IDS.iter()
+            .find(|id| id.raw() == execution_id)
+            .unwrap_or_else(|| panic!("unknown execution id {execution_id}"))
+    }
+}
+
+fn data(id: Id, bare: bool) -> ExecutionData {
+    ExecutionData {
+        contract: Contract {
+            contract_id: id.contract_id(),
+            security_type: (id == Id::Combo).then_some(SecurityType::Spread),
+            ..Default::default()
+        },
+        execution: Execution {
+            execution_id: id.raw().to_string(),
+            perm_id: if id == Id::Plain { 0 } else { PERM },
+            shares: 1.0,
+            option_exercise_type: if bare { OptionExerciseType::Exercise } else { OptionExerciseType::None },
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn report(id: Id) -> CommissionAndFeesReport {
+    CommissionAndFeesReport {
+        execution_id: id.raw().to_string(),
+        commission_and_fees: id.fee(),
+        ..Default::default()
+    }
+}
+
+fn checked_report(report: &CommissionAndFeesReport, id: Id) {
+    assert_eq!(report.execution_id, id.raw(), "the returned report's execution id");
+    assert_eq!(report.commission_and_fees, id.fee(), "the returned report's fee");
+}
+
+/// A fill as text: the execution's name, `+fee` when it carries its own report, and the legs.
+fn shape(fill: &Fill) -> String {
+    let id = Id::of(&fill.execution.execution.execution_id);
+    let fee = match &fill.commission {
+        Some(report) => {
+            checked_report(report, id);
+            " +fee"
+        }
+        None => "",
+    };
+    let legs = if fill.legs.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", fill.legs.iter().map(shape).collect::<Vec<_>>().join(", "))
+    };
+    format!("{}{fee}{legs}", id.name())
+}
+
+fn names(ids: impl Iterator<Item = Id>) -> String {
+    ids.map(Id::name).collect::<Vec<_>>().join(", ")
+}
+
+fn fills_text(fills: &[Fill]) -> String {
+    fills.iter().map(shape).collect::<Vec<_>>().join(", ")
+}
+
+fn unpaired_parts(unpaired: &Unpaired) -> Vec<String> {
+    let mut parts = Vec::new();
+    if !unpaired.executions.is_empty() {
+        let ids = unpaired.executions.iter().map(|execution| Id::of(&execution.execution.execution_id));
+        parts.push(format!("unpaired executions: {}", names(ids)));
+    }
+    if !unpaired.reports.is_empty() {
+        let ids = unpaired.reports.iter().map(|report| Id::of(&report.execution_id));
+        parts.push(format!("unpaired reports: {}", names(ids)));
+    }
+    if !unpaired.fills.is_empty() {
+        parts.push(format!("unpaired fills: {}", fills_text(&unpaired.fills)));
+    }
+    parts
+}
+
+fn or_nothing(parts: Vec<String>) -> String {
+    if parts.is_empty() {
+        "nothing".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn execution_text(fill: Option<Fill>) -> String {
+    fill.map_or("nothing".to_string(), |fill| format!("fill {}", shape(&fill)))
+}
+
+fn report_text(result: ReportMatch, id: Id) -> String {
+    match result {
+        ReportMatch::Paired(fill) => format!("Paired: {}", shape(&fill)),
+        ReportMatch::Waiting => "Waiting".to_string(),
+        ReportMatch::ComboPending => "ComboPending".to_string(),
+        ReportMatch::Late(report) => {
+            checked_report(&report, id);
+            "Late".to_string()
+        }
+        ReportMatch::Duplicate(report) => {
+            checked_report(&report, id);
+            "Duplicate".to_string()
+        }
+    }
+}
+
+fn reply_text(fills: &[Fill], unpaired: &Unpaired) -> String {
+    let mut parts = Vec::new();
+    if !fills.is_empty() {
+        parts.push(format!("fills: {}", fills_text(fills)));
+    }
+    parts.extend(unpaired_parts(unpaired));
+    or_nothing(parts)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum S {
     Unknown,
     ExecutionWaiting,
     ReportWaiting,
-    PartHeld,
-    PartReported,
+    Held,
+    HeldReported,
     Unreported,
     Reported,
-    Superseded,
+    SupersededNoReport,
+    SupersededReported,
+}
+
+fn state_name(state: S) -> &'static str {
+    match state {
+        S::Unknown => "unknown",
+        S::ExecutionWaiting => "execution waiting",
+        S::ReportWaiting => "report waiting",
+        S::Held => "held",
+        S::HeldReported => "held, reported",
+        S::Unreported => "handed out, no report",
+        S::Reported => "handed out, reported",
+        S::SupersededNoReport => "superseded, no report",
+        S::SupersededReported => "superseded, reported",
+    }
+}
+
+fn state_of(matcher: &FillMatcher, id: Id) -> S {
+    let raw = id.raw();
+    let mut at = Vec::new();
+    if matcher.executions.iter().any(|(execution, _)| execution.execution.execution_id == raw) {
+        at.push(S::ExecutionWaiting);
+    }
+    if matcher.reports.iter().any(|(report, _)| report.execution_id == raw) {
+        at.push(S::ReportWaiting);
+    }
+    for parts in &matcher.combo_parts {
+        for (fill, _) in parts.fills().filter(|(fill, _)| fill.execution.execution.execution_id == raw) {
+            at.push(if fill.commission.is_some() { S::HeldReported } else { S::Held });
+        }
+    }
+    if let Some((_, handout)) = matcher.handouts.get(raw) {
+        at.push(match handout {
+            Handout::Unreported { .. } => S::Unreported,
+            Handout::Reported => S::Reported,
+            Handout::Superseded { reported: false } => S::SupersededNoReport,
+            Handout::Superseded { reported: true } => S::SupersededReported,
+        });
+    }
+    assert!(at.len() <= 1, "{raw} is in several places: {at:?}");
+    at.pop().unwrap_or(S::Unknown)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Item {
+    Execution(Id),
+    Report(Id),
+}
+
+struct Scenario {
+    matcher: FillMatcher,
+    start: Instant,
+}
+
+impl Scenario {
+    fn new(announced: bool) -> Self {
+        let mut matcher = FillMatcher::new().memory(MEMORY);
+        if announced {
+            let leg = |contract_id| ComboLeg {
+                contract_id,
+                ratio: 1,
+                ..Default::default()
+            };
+            matcher.add_combo(PERM, &[leg(Id::Leg1.contract_id()), leg(Id::Leg2.contract_id())]);
+        }
+        Self {
+            matcher,
+            start: Instant::now(),
+        }
+    }
+
+    /// The result of `call` as text, with `; spec gap` when the call logged one.
+    fn recorded(&mut self, call: impl FnOnce(&mut Self) -> String) -> String {
+        take_gaps();
+        let result = call(self);
+        let gaps = take_gaps();
+        let known = "spec gap: fill matcher: state superseded, no report, event report";
+        assert!(gaps.iter().all(|gap| gap == known), "unknown gaps {gaps:?}");
+        if gaps.is_empty() {
+            result
+        } else {
+            format!("{result}; spec gap")
+        }
+    }
+
+    fn execution(&mut self, id: Id) -> String {
+        self.recorded(|s| execution_text(s.matcher.push_execution_at(data(id, false), s.start)))
+    }
+
+    fn execution_bare(&mut self, id: Id) -> String {
+        self.recorded(|s| execution_text(s.matcher.push_execution_at(data(id, true), s.start)))
+    }
+
+    fn report(&mut self, id: Id) -> String {
+        self.recorded(|s| {
+            let result = s.matcher.push_report_at(report(id), s.start);
+            report_text(result, id)
+        })
+    }
+
+    fn expire(&mut self) -> String {
+        self.recorded(|s| {
+            let unpaired = s.matcher.take_expired_at(MAX_WAIT, s.start + MAX_WAIT + Duration::from_secs(1));
+            or_nothing(unpaired_parts(&unpaired))
+        })
+    }
+
+    fn before_expiry(&mut self) -> String {
+        self.recorded(|s| {
+            let unpaired = s.matcher.take_expired_at(MAX_WAIT, s.start + MAX_WAIT - Duration::from_millis(1));
+            or_nothing(unpaired_parts(&unpaired))
+        })
+    }
+
+    fn put_back(&mut self, id: Id) -> String {
+        self.recorded(|s| match s.matcher.put_back(data(id, false)) {
+            None => "taken back".to_string(),
+            Some(execution) => {
+                assert_eq!(execution.execution.execution_id, id.raw(), "the execution given back");
+                "given back".to_string()
+            }
+        })
+    }
+
+    fn reply(&mut self, items: &[Item]) -> String {
+        self.recorded(|s| {
+            let rows = items.iter().map(|item| match *item {
+                Item::Execution(id) => Executions::ExecutionData(data(id, false)),
+                Item::Report(id) => Executions::CommissionAndFeesReport(report(id)),
+            });
+            let (fills, unpaired) = s.matcher.pair_executions(rows);
+            reply_text(&fills, &unpaired)
+        })
+    }
+
+    fn evict(&mut self) -> String {
+        for index in 0..=MEMORY {
+            let mut filler = data(Id::Plain, true);
+            filler.execution.execution_id = format!("filler.{index}");
+            filler.execution.perm_id = 0;
+            let fill = self.matcher.push_execution_at(filler, self.start);
+            assert!(fill.is_some(), "a filler hands itself out");
+        }
+        "nothing".to_string()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum C {
-    None,
-    Open,
-    Closing,
-    Corrected,
+enum Next {
+    Same,
+    To(S),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,43 +359,8 @@ enum E {
     ReplyReport,
     ReplyBoth,
     Eviction,
-    MissingPart,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Out {
-    Nothing,
-    Filled,
-    FillBare,
-    ComboFill,
-    Waiting,
-    Paired,
-    PairedCombo,
-    ComboPending,
-    Late,
-    Duplicate,
-    UnpairedExecutions,
-    UnpairedReports,
-    UnpairedFills,
-    UnpairedFillsOther,
-    TakenBack,
-    GivenBack,
-    ReplyFill,
-    ReplyFillBare,
-    ReplyComboFill,
-}
-
-const STATES: &[S] = &[
-    S::Unknown,
-    S::ExecutionWaiting,
-    S::ReportWaiting,
-    S::PartHeld,
-    S::PartReported,
-    S::Unreported,
-    S::Reported,
-    S::Superseded,
-];
-const COMBOS: &[C] = &[C::None, C::Open, C::Closing, C::Corrected];
 const EVENTS: &[E] = &[
     E::Execution,
     E::ExecutionBare,
@@ -94,297 +372,70 @@ const EVENTS: &[E] = &[
     E::ReplyReport,
     E::ReplyBoth,
     E::Eviction,
-    E::MissingPart,
 ];
 
-fn data(id: &str, bare: bool) -> ExecutionData {
-    ExecutionData {
-        contract: Contract {
-            contract_id: LEG_CONTRACT,
-            security_type: (id == COMBO).then_some(SecurityType::Spread),
-            ..Default::default()
-        },
-        execution: Execution {
-            execution_id: id.to_string(),
-            perm_id: if id == PLAIN || id.starts_with('y') { 0 } else { PERM },
-            shares: 1.0,
-            option_exercise_type: if bare { OptionExerciseType::Exercise } else { OptionExerciseType::None },
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
-fn report(id: &str) -> CommissionAndFeesReport {
-    CommissionAndFeesReport {
-        execution_id: id.to_string(),
-        commission_and_fees: 1.25,
-        ..Default::default()
-    }
-}
-
-struct Scenario {
-    matcher: FillMatcher,
-    start: Instant,
-    id: &'static str,
-}
-
-impl Scenario {
-    fn push(&mut self, id: &str) -> Option<Fill> {
-        self.matcher.push_execution_at(data(id, false), self.start)
-    }
-
-    fn report(&mut self, id: &str) -> ReportMatch {
-        self.matcher.push_report_at(report(id), self.start)
-    }
-
-    fn expire_all(&mut self) {
-        self.matcher.take_expired_at(Duration::ZERO, self.start);
-    }
-}
-
-fn build(state: S, combo: C) -> Option<Scenario> {
-    let id = match (combo, state) {
-        (C::None, _) => PLAIN,
-        (_, S::PartHeld) => COMBO,
-        _ => LEG,
-    };
-    let mut matcher = FillMatcher::new().memory(MEMORY);
-    if combo != C::None {
-        matcher.add_combo(
-            PERM,
-            &[ComboLeg {
-                contract_id: LEG_CONTRACT,
-                ratio: 1,
-                ..Default::default()
-            }],
-        );
-    }
-    let mut scenario = Scenario {
-        matcher,
-        start: Instant::now(),
-        id,
-    };
-    let reachable = matches!(
-        (state, combo),
-        (S::Unknown | S::ExecutionWaiting | S::ReportWaiting, _)
-            | (S::PartHeld, C::Open)
-            | (S::PartReported, C::Open | C::Corrected)
-            | (S::Unreported | S::Reported, C::None | C::Open)
-            | (S::Superseded, C::Open)
-    );
-    if !reachable {
-        return None;
-    }
-    match combo {
-        C::Closing => {
-            scenario.push(COMBO);
-        }
-        C::Corrected => {
-            scenario.push(LATER);
-            scenario.report(LATER);
-        }
-        C::None | C::Open => {}
-    }
-    match (state, combo) {
-        (S::Unknown, _) => {}
-        (S::ExecutionWaiting, _) => {
-            scenario.push(id);
-        }
-        (S::ReportWaiting, _) => {
-            scenario.report(id);
-        }
-        (S::PartHeld, _) => {
-            scenario.push(id);
-        }
-        (S::PartReported, _) => {
-            scenario.push(id);
-            scenario.report(id);
-        }
-        (S::Unreported, _) => {
-            scenario.push(id);
-            scenario.expire_all();
-        }
-        (S::Reported, _) => {
-            scenario.push(id);
-            scenario.report(id);
-            scenario.expire_all();
-        }
-        (S::Superseded, _) => {
-            scenario.push(id);
-            scenario.report(id);
-            scenario.push(LATER);
-            scenario.report(LATER);
-            scenario.expire_all();
-        }
-    }
-    Some(scenario)
-}
-
-fn state_of(matcher: &FillMatcher, id: &str) -> S {
-    let mut at = Vec::new();
-    if matcher.executions.iter().any(|(execution, _)| execution.execution.execution_id == id) {
-        at.push(S::ExecutionWaiting);
-    }
-    if matcher.reports.iter().any(|(report, _)| report.execution_id == id) {
-        at.push(S::ReportWaiting);
-    }
-    for parts in &matcher.combo_parts {
-        for (fill, _) in parts.fills().filter(|(fill, _)| fill.execution.execution.execution_id == id) {
-            at.push(if fill.commission.is_some() { S::PartReported } else { S::PartHeld });
-        }
-    }
-    if let Some((_, handout)) = matcher.handouts.get(id) {
-        at.push(match handout {
-            Handout::Unreported { .. } => S::Unreported,
-            Handout::Reported => S::Reported,
-            Handout::Superseded => S::Superseded,
-        });
-    }
-    assert!(at.len() <= 1, "{id} is in several places: {at:?}");
-    at.pop().unwrap_or(S::Unknown)
-}
-
-fn holds(fill: &Fill, id: &str) -> bool {
-    fill.execution.execution.execution_id == id || fill.legs.iter().any(|leg| holds(leg, id))
-}
-
-fn out_fill(fill: Option<Fill>) -> Out {
-    match fill {
-        None => Out::Nothing,
-        Some(fill) if !fill.legs.is_empty() => Out::ComboFill,
-        Some(fill) if fill.commission.is_some() => Out::Filled,
-        Some(_) => Out::FillBare,
-    }
-}
-
-fn out_report(result: ReportMatch) -> Out {
-    match result {
-        ReportMatch::Paired(fill) if fill.legs.is_empty() => Out::Paired,
-        ReportMatch::Paired(_) => Out::PairedCombo,
-        ReportMatch::Waiting => Out::Waiting,
-        ReportMatch::ComboPending => Out::ComboPending,
-        ReportMatch::Late(_) => Out::Late,
-        ReportMatch::Duplicate(_) => Out::Duplicate,
-    }
-}
-
-fn out_unpaired(unpaired: &Unpaired, id: &str) -> Out {
-    if unpaired.executions.iter().any(|execution| execution.execution.execution_id == id) {
-        Out::UnpairedExecutions
-    } else if unpaired.reports.iter().any(|report| report.execution_id == id) {
-        Out::UnpairedReports
-    } else if unpaired.fills.iter().any(|fill| holds(fill, id)) {
-        Out::UnpairedFills
-    } else if !unpaired.fills.is_empty() {
-        Out::UnpairedFillsOther
-    } else {
-        Out::Nothing
-    }
-}
-
-fn out_reply(fills: &[Fill], unpaired: &Unpaired, id: &str) -> Out {
-    match fills.iter().find(|fill| holds(fill, id)) {
-        Some(fill) if fill.execution.execution.execution_id != id => Out::ReplyComboFill,
-        Some(fill) if fill.commission.is_some() => Out::ReplyFill,
-        Some(_) => Out::ReplyFillBare,
-        None => out_unpaired(unpaired, id),
-    }
-}
-
-fn apply(scenario: &mut Scenario, on: E) -> Out {
-    let (id, start) = (scenario.id, scenario.start);
-    match on {
-        E::Execution => out_fill(scenario.push(id)),
-        E::ExecutionBare => out_fill(scenario.matcher.push_execution_at(data(id, true), start)),
-        E::Report => out_report(scenario.report(id)),
-        E::Expiry => out_unpaired(&scenario.matcher.take_expired_at(MAX_WAIT, start + MAX_WAIT), id),
-        E::BeforeExpiry => out_unpaired(
-            &scenario.matcher.take_expired_at(MAX_WAIT, start + MAX_WAIT - Duration::from_millis(1)),
-            id,
-        ),
-        E::PutBack => match scenario.matcher.put_back(data(id, false)) {
-            None => Out::TakenBack,
-            Some(_) => Out::GivenBack,
-        },
-        E::ReplyExecution => {
-            let (fills, unpaired) = scenario.matcher.pair_executions([Executions::ExecutionData(data(id, false))]);
-            out_reply(&fills, &unpaired, id)
-        }
-        E::ReplyReport => {
-            let (fills, unpaired) = scenario.matcher.pair_executions([Executions::CommissionAndFeesReport(report(id))]);
-            out_reply(&fills, &unpaired, id)
-        }
-        E::ReplyBoth => {
-            let (fills, unpaired) = scenario.matcher.pair_executions([
-                Executions::ExecutionData(data(id, false)),
-                Executions::CommissionAndFeesReport(report(id)),
-            ]);
-            out_reply(&fills, &unpaired, id)
-        }
-        E::Eviction => {
-            for index in 0..=MEMORY {
-                scenario.matcher.push_execution_at(data(&format!("y{index}"), true), start);
-            }
-            Out::Nothing
-        }
-        E::MissingPart => {
-            if id == COMBO {
-                scenario.push(LEG);
-                out_report(scenario.report(LEG))
-            } else {
-                out_fill(scenario.push(COMBO))
-            }
-        }
-    }
-}
-
-fn observe(state: S, combo: C, on: E) -> Option<(S, Out, Vec<String>)> {
-    let mut scenario = build(state, combo)?;
-    assert_eq!(state_of(&scenario.matcher, scenario.id), state, "{state:?} {combo:?} is built");
-    take_gaps();
-    let out = apply(&mut scenario, on);
-    Some((state_of(&scenario.matcher, scenario.id), out, take_gaps()))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Next {
-    Same,
-    To(S),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Id {
-    Plain,
-    Combo,
-    Leg,
-    Later,
-}
+const STATES: &[S] = &[S::Unknown, S::ExecutionWaiting, S::ReportWaiting, S::Unreported, S::Reported];
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
-    Announce,
-    Execution(Id),
-    Report(Id),
-    ExpireAll,
+    Execution,
+    Report,
+    Expire,
 }
 
-/// A hand-written sequence that leaves `subject` in one of the row's states, then applies `on`.
+fn build(state: S) -> Scenario {
+    let mut scenario = Scenario::new(false);
+    let steps: &[Step] = match state {
+        S::Unknown => &[],
+        S::ExecutionWaiting => &[Step::Execution],
+        S::ReportWaiting => &[Step::Report],
+        S::Unreported => &[Step::Execution, Step::Expire],
+        S::Reported => &[Step::Execution, Step::Report],
+        other => panic!("{other:?} is not a state of a single execution"),
+    };
+    run(&mut scenario, steps);
+    scenario
+}
+
+fn run(scenario: &mut Scenario, steps: &[Step]) {
+    for step in steps {
+        match step {
+            Step::Execution => scenario.execution(Id::Plain),
+            Step::Report => scenario.report(Id::Plain),
+            Step::Expire => scenario.expire(),
+        };
+    }
+}
+
+fn apply(scenario: &mut Scenario, on: E) -> String {
+    let id = Id::Plain;
+    match on {
+        E::Execution => scenario.execution(id),
+        E::ExecutionBare => scenario.execution_bare(id),
+        E::Report => scenario.report(id),
+        E::Expiry => scenario.expire(),
+        E::BeforeExpiry => scenario.before_expiry(),
+        E::PutBack => scenario.put_back(id),
+        E::ReplyExecution => scenario.reply(&[Item::Execution(id)]),
+        E::ReplyReport => scenario.reply(&[Item::Report(id)]),
+        E::ReplyBoth => scenario.reply(&[Item::Execution(id), Item::Report(id)]),
+        E::Eviction => scenario.evict(),
+    }
+}
+
+/// A hand-written sequence that leaves `e1` in one of the row's states, then applies `on`.
 #[derive(Clone, Copy)]
 struct Example {
     steps: &'static [Step],
-    subject: Id,
     on: E,
 }
 
 struct Row {
     name: &'static str,
     states: &'static [S],
-    combos: &'static [C],
     events: &'static [E],
     next: Next,
-    out: Out,
-    logs_gap: bool,
+    result: &'static str,
     evidence: &'static [&'static str],
     example: Example,
 }
@@ -393,864 +444,792 @@ struct Row {
 const fn row(
     name: &'static str,
     states: &'static [S],
-    combos: &'static [C],
     events: &'static [E],
     next: Next,
-    out: Out,
+    result: &'static str,
     evidence: &'static [&'static str],
     example: Example,
 ) -> Row {
     Row {
         name,
         states,
-        combos,
         events,
         next,
-        out,
-        logs_gap: false,
+        result,
         evidence,
         example,
     }
 }
 
-const fn ex(steps: &'static [Step], subject: Id, on: E) -> Example {
-    Example { steps, subject, on }
+const fn ex(steps: &'static [Step], on: E) -> Example {
+    Example { steps, on }
 }
 
 const TIMING: &str = "orders.md#commission-report-timing-and-values";
 const REPLY: &str = "orders.md#executions-request-id-on-replies-and-live-fills";
 const COMBOS_RECORDED: &str = "orders.md#combo-bag-executions-and-commissions";
 const EXERCISE: &str = "orders.md#exercise_options-replies";
-const LEG_FIRST: &str = "ASSUMED: record corrected leg executions, a leg before its combo-level execution, and a combo-level report";
+const OBSERVE_COMBOS: &str =
+    "ASSUMED: observe combo fills with a raw capture for corrections, a leg before its combo-level execution, and a combo-level report";
 const MEMORY_BOUND: &str = "LIBRARY: the matcher remembers a bounded number of handed-out ids";
-const EITHER_ORDER: &str = "LIBRARY: TWS sent each report after its execution in every recording; the matcher also takes the report first";
 const POLICY_DROP: &str = "LIBRARY: a repeat of a held or handed-out execution is dropped";
 const POLICY_REPEAT: &str = "LIBRARY: a second report for an execution is a duplicate";
-const POLICY_PUT_BACK: &str = "LIBRARY: put_back returns only an execution handed out without a report";
-const POLICY_EXPIRY: &str = "LIBRARY: the expiry takes what has waited at least max_wait; a combo expires with its first part";
+const POLICY_EITHER_ORDER: &str = "LIBRARY: the matcher pairs a report that arrives before its execution";
+const POLICY_PUT_BACK: &str = "LIBRARY: put_back takes back only an execution handed out without a report";
+const POLICY_EXPIRY: &str = "LIBRARY: the expiry takes what has waited at least max_wait";
 const POLICY_ASSEMBLY: &str = "LIBRARY: a combo is handed out when every leg has filled its ratio times the combo quantity";
-
-const ALL_COMBOS: &[C] = COMBOS;
-const NO_COMBO: &[C] = &[C::None];
-const OPEN: &[C] = &[C::Open];
-const CLOSING: &[C] = &[C::Closing];
-const CORRECTED: &[C] = &[C::Corrected];
-const NONE_OPEN: &[C] = &[C::None, C::Open];
-const OPEN_CORRECTED: &[C] = &[C::Open, C::Corrected];
-const OPEN_CLOSING: &[C] = &[C::Open, C::Closing];
-const CLOSING_CORRECTED: &[C] = &[C::Closing, C::Corrected];
-const HANDED_OUT: &[S] = &[S::Unreported, S::Reported, S::Superseded];
-const HELD_OR_HANDED_OUT: &[S] = &[
-    S::ExecutionWaiting,
-    S::PartHeld,
-    S::PartReported,
-    S::Unreported,
-    S::Reported,
-    S::Superseded,
-];
-const EXECUTIONS: &[E] = &[E::Execution, E::ExecutionBare];
+const POLICY_ANY_ORDER: &str = "LIBRARY: the matcher assembles a combo whatever order its reports arrive in";
+const POLICY_SEPARATE: &str = "LIBRARY: a combo the matcher was not told about comes as separate fills";
 
 use Next::{Same, To};
-use Out::*;
-use Step::{Announce, ExpireAll};
-use S::{ExecutionWaiting, PartHeld, PartReported, ReportWaiting, Reported, Superseded, Unknown, Unreported};
-
-const fn exec(id: Id) -> Step {
-    Step::Execution(id)
-}
-
-const fn rep(id: Id) -> Step {
-    Step::Report(id)
-}
+use S::{ExecutionWaiting, ReportWaiting, Reported, Unknown, Unreported};
 
 const ROWS: &[Row] = &[
     row(
         "execution first",
         &[Unknown],
-        ALL_COMBOS,
         &[E::Execution],
         To(ExecutionWaiting),
-        Nothing,
-        &[TIMING, LEG_FIRST],
-        ex(&[], Id::Plain, E::Execution),
+        "nothing",
+        &[TIMING],
+        ex(&[], E::Execution),
     ),
     row(
         "no report expected",
         &[Unknown],
-        NO_COMBO,
         &[E::ExecutionBare],
         To(Unreported),
-        FillBare,
+        "fill e1",
         &[EXERCISE],
-        ex(&[], Id::Plain, E::ExecutionBare),
-    ),
-    row(
-        "no report expected, combo part",
-        &[Unknown],
-        OPEN_CORRECTED,
-        &[E::ExecutionBare],
-        To(PartHeld),
-        Nothing,
-        &[COMBOS_RECORDED, LEG_FIRST],
-        ex(&[Announce], Id::Combo, E::ExecutionBare),
-    ),
-    row(
-        "no report expected, completes the combo",
-        &[Unknown],
-        CLOSING,
-        &[E::ExecutionBare],
-        To(Unreported),
-        ComboFill,
-        &[POLICY_ASSEMBLY],
-        ex(&[Announce, exec(Id::Combo)], Id::Leg, E::ExecutionBare),
+        ex(&[], E::ExecutionBare),
     ),
     row(
         "execution after its report",
         &[ReportWaiting],
-        NO_COMBO,
-        EXECUTIONS,
+        &[E::Execution, E::ExecutionBare],
         To(Reported),
-        Filled,
-        &[EITHER_ORDER],
-        ex(&[rep(Id::Plain)], Id::Plain, E::Execution),
-    ),
-    row(
-        "execution after its report, combo part",
-        &[ReportWaiting],
-        OPEN_CORRECTED,
-        EXECUTIONS,
-        To(PartReported),
-        Nothing,
-        &[EITHER_ORDER, LEG_FIRST],
-        ex(&[Announce, rep(Id::Leg)], Id::Leg, E::Execution),
-    ),
-    row(
-        "execution after its report, completes the combo",
-        &[ReportWaiting],
-        CLOSING,
-        EXECUTIONS,
-        To(Reported),
-        ComboFill,
-        &[EITHER_ORDER, POLICY_ASSEMBLY],
-        ex(&[Announce, exec(Id::Combo), rep(Id::Leg)], Id::Leg, E::Execution),
+        "fill e1 +fee",
+        &[COMBOS_RECORDED, POLICY_EITHER_ORDER],
+        ex(&[Step::Report], E::Execution),
     ),
     row(
         "execution repeated",
-        HELD_OR_HANDED_OUT,
-        ALL_COMBOS,
-        EXECUTIONS,
+        &[ExecutionWaiting, Unreported, Reported],
+        &[E::Execution, E::ExecutionBare],
         Same,
-        Nothing,
+        "nothing",
         &[REPLY, POLICY_DROP, MEMORY_BOUND],
-        ex(&[exec(Id::Plain)], Id::Plain, E::Execution),
+        ex(&[Step::Execution], E::Execution),
     ),
     row(
         "report first",
         &[Unknown],
-        ALL_COMBOS,
         &[E::Report],
         To(ReportWaiting),
-        Waiting,
-        &[EITHER_ORDER, "LIBRARY: a report for an id the memory dropped is new"],
-        ex(&[], Id::Plain, E::Report),
+        "Waiting",
+        &[COMBOS_RECORDED, POLICY_EITHER_ORDER],
+        ex(&[], E::Report),
     ),
     row(
         "report pairs",
         &[ExecutionWaiting],
-        NO_COMBO,
         &[E::Report],
         To(Reported),
-        Paired,
+        "Paired: e1 +fee",
         &[TIMING],
-        ex(&[exec(Id::Plain)], Id::Plain, E::Report),
-    ),
-    row(
-        "report for a waiting part",
-        &[ExecutionWaiting],
-        OPEN_CORRECTED,
-        &[E::Report],
-        To(PartReported),
-        ComboPending,
-        &[COMBOS_RECORDED, LEG_FIRST],
-        ex(&[Announce, exec(Id::Leg)], Id::Leg, E::Report),
-    ),
-    row(
-        "report completes the combo",
-        &[ExecutionWaiting],
-        CLOSING,
-        &[E::Report],
-        To(Reported),
-        PairedCombo,
-        &[COMBOS_RECORDED, POLICY_ASSEMBLY],
-        ex(&[Announce, exec(Id::Combo), exec(Id::Leg)], Id::Leg, E::Report),
-    ),
-    row(
-        "report for a held part",
-        &[PartHeld],
-        OPEN,
-        &[E::Report],
-        To(PartReported),
-        ComboPending,
-        &[LEG_FIRST],
-        ex(&[Announce, exec(Id::Combo)], Id::Combo, E::Report),
-    ),
-    row(
-        "report repeated for a part",
-        &[PartReported],
-        OPEN_CORRECTED,
-        &[E::Report],
-        Same,
-        Duplicate,
-        &[POLICY_REPEAT, LEG_FIRST],
-        ex(&[Announce, exec(Id::Leg), rep(Id::Leg)], Id::Leg, E::Report),
+        ex(&[Step::Execution], E::Report),
     ),
     row(
         "report repeated while waiting",
         &[ReportWaiting],
-        ALL_COMBOS,
         &[E::Report],
         Same,
-        Duplicate,
+        "Duplicate",
         &[POLICY_REPEAT],
-        ex(&[rep(Id::Plain)], Id::Plain, E::Report),
+        ex(&[Step::Report], E::Report),
     ),
     row(
         "report after the hand-out",
         &[Unreported],
-        NONE_OPEN,
         &[E::Report],
         To(Reported),
-        Late,
-        &[REPLY, LEG_FIRST],
-        ex(&[exec(Id::Plain), ExpireAll], Id::Plain, E::Report),
+        "Late",
+        &[REPLY],
+        ex(&[Step::Execution, Step::Expire], E::Report),
     ),
     row(
         "report repeated after the hand-out",
         &[Reported],
-        NONE_OPEN,
         &[E::Report],
         Same,
-        Duplicate,
+        "Duplicate",
         &[REPLY, POLICY_REPEAT],
-        ex(&[exec(Id::Plain), rep(Id::Plain)], Id::Plain, E::Report),
+        ex(&[Step::Execution, Step::Report], E::Report),
     ),
-    Row {
-        logs_gap: true,
-        ..row(
-            "report of a superseded revision",
-            &[Superseded],
-            OPEN,
-            &[E::Report],
-            Same,
-            Duplicate,
-            &[LEG_FIRST],
-            ex(
-                &[Announce, exec(Id::Leg), rep(Id::Leg), exec(Id::Later), rep(Id::Later), ExpireAll],
-                Id::Leg,
-                E::Report,
-            ),
-        )
-    },
     row(
         "before the expiry",
-        &[
-            Unknown,
-            ExecutionWaiting,
-            ReportWaiting,
-            PartHeld,
-            PartReported,
-            Unreported,
-            Reported,
-            Superseded,
-        ],
-        ALL_COMBOS,
+        &[Unknown, ExecutionWaiting, ReportWaiting, Unreported, Reported],
         &[E::BeforeExpiry],
         Same,
-        Nothing,
+        "nothing",
         &[POLICY_EXPIRY],
-        ex(&[exec(Id::Plain)], Id::Plain, E::BeforeExpiry),
+        ex(&[Step::Execution], E::BeforeExpiry),
     ),
     row(
         "expiry, nothing held",
-        &[Unknown],
-        NONE_OPEN,
+        &[Unknown, Unreported, Reported],
         &[E::Expiry],
         Same,
-        Nothing,
+        "nothing",
         &[POLICY_EXPIRY],
-        ex(&[], Id::Plain, E::Expiry),
-    ),
-    row(
-        "expiry, nothing held, handed out",
-        HANDED_OUT,
-        ALL_COMBOS,
-        &[E::Expiry],
-        Same,
-        Nothing,
-        &[POLICY_EXPIRY],
-        ex(&[exec(Id::Plain), ExpireAll], Id::Plain, E::Expiry),
-    ),
-    row(
-        "expiry gives up the combo",
-        &[Unknown],
-        CLOSING_CORRECTED,
-        &[E::Expiry],
-        Same,
-        UnpairedFillsOther,
-        &[POLICY_EXPIRY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Combo)], Id::Leg, E::Expiry),
+        ex(&[], E::Expiry),
     ),
     row(
         "waiting execution expires",
         &[ExecutionWaiting],
-        NO_COMBO,
         &[E::Expiry],
         To(Unreported),
-        UnpairedExecutions,
+        "unpaired executions: e1",
         &[REPLY, POLICY_EXPIRY],
-        ex(&[exec(Id::Plain)], Id::Plain, E::Expiry),
-    ),
-    row(
-        "waiting part expires",
-        &[ExecutionWaiting],
-        OPEN_CLOSING,
-        &[E::Expiry],
-        To(Unreported),
-        UnpairedFills,
-        &[POLICY_EXPIRY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Leg)], Id::Leg, E::Expiry),
-    ),
-    row(
-        "waiting part expires, corrected",
-        &[ExecutionWaiting],
-        CORRECTED,
-        &[E::Expiry],
-        To(Superseded),
-        UnpairedFillsOther,
-        &[POLICY_EXPIRY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Later), rep(Id::Later), exec(Id::Leg)], Id::Leg, E::Expiry),
+        ex(&[Step::Execution], E::Expiry),
     ),
     row(
         "waiting report expires",
         &[ReportWaiting],
-        ALL_COMBOS,
         &[E::Expiry],
         To(Unknown),
-        UnpairedReports,
+        "unpaired reports: e1",
         &[COMBOS_RECORDED, POLICY_EXPIRY],
-        ex(&[rep(Id::Plain)], Id::Plain, E::Expiry),
-    ),
-    row(
-        "held part expires",
-        &[PartHeld],
-        OPEN,
-        &[E::Expiry],
-        To(Unreported),
-        UnpairedFills,
-        &[POLICY_EXPIRY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Combo)], Id::Combo, E::Expiry),
-    ),
-    row(
-        "reported part expires",
-        &[PartReported],
-        OPEN,
-        &[E::Expiry],
-        To(Reported),
-        UnpairedFills,
-        &[POLICY_EXPIRY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Leg), rep(Id::Leg)], Id::Leg, E::Expiry),
-    ),
-    row(
-        "reported part expires, corrected",
-        &[PartReported],
-        CORRECTED,
-        &[E::Expiry],
-        To(Superseded),
-        UnpairedFillsOther,
-        &[POLICY_EXPIRY, LEG_FIRST],
-        ex(
-            &[Announce, exec(Id::Later), rep(Id::Later), exec(Id::Leg), rep(Id::Leg)],
-            Id::Leg,
-            E::Expiry,
-        ),
+        ex(&[Step::Report], E::Expiry),
     ),
     row(
         "put back",
         &[Unreported],
-        NONE_OPEN,
         &[E::PutBack],
         To(ExecutionWaiting),
-        TakenBack,
+        "taken back",
         &[POLICY_PUT_BACK],
-        ex(&[exec(Id::Plain), ExpireAll], Id::Plain, E::PutBack),
+        ex(&[Step::Execution, Step::Expire], E::PutBack),
     ),
     row(
         "put back refused",
-        &[Unknown, ExecutionWaiting, ReportWaiting, PartHeld, PartReported, Reported, Superseded],
-        ALL_COMBOS,
+        &[Unknown, ExecutionWaiting, ReportWaiting, Reported],
         &[E::PutBack],
         Same,
-        GivenBack,
+        "given back",
         &[POLICY_PUT_BACK],
-        ex(&[exec(Id::Plain)], Id::Plain, E::PutBack),
+        ex(&[Step::Execution], E::PutBack),
     ),
     row(
         "reply lists an unseen execution",
         &[Unknown],
-        NO_COMBO,
         &[E::ReplyExecution],
         To(Unreported),
-        UnpairedExecutions,
+        "unpaired executions: e1",
         &[REPLY],
-        ex(&[], Id::Plain, E::ReplyExecution),
-    ),
-    row(
-        "reply lists an unseen part",
-        &[Unknown],
-        OPEN,
-        &[E::ReplyExecution],
-        To(Unreported),
-        UnpairedFills,
-        &[REPLY, LEG_FIRST],
-        ex(&[Announce], Id::Leg, E::ReplyExecution),
-    ),
-    row(
-        "reply lists a part of a live combo",
-        &[Unknown],
-        CLOSING_CORRECTED,
-        &[E::ReplyExecution],
-        To(ExecutionWaiting),
-        Nothing,
-        &[REPLY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Combo)], Id::Leg, E::ReplyExecution),
+        ex(&[], E::ReplyExecution),
     ),
     row(
         "reply lists the execution of a waiting report",
         &[ReportWaiting],
-        NO_COMBO,
         &[E::ReplyExecution],
         To(Reported),
-        ReplyFill,
-        &[REPLY],
-        ex(&[rep(Id::Plain)], Id::Plain, E::ReplyExecution),
-    ),
-    row(
-        "reply lists the part of a waiting report",
-        &[ReportWaiting],
-        OPEN,
-        &[E::ReplyExecution],
-        To(Reported),
-        UnpairedFills,
-        &[REPLY, LEG_FIRST],
-        ex(&[Announce, rep(Id::Leg)], Id::Leg, E::ReplyExecution),
-    ),
-    row(
-        "reply lists the part of a waiting report, completes the combo",
-        &[ReportWaiting],
-        CLOSING,
-        &[E::ReplyExecution],
-        To(Reported),
-        ReplyComboFill,
-        &[REPLY, POLICY_ASSEMBLY],
-        ex(&[Announce, exec(Id::Combo), rep(Id::Leg)], Id::Leg, E::ReplyExecution),
-    ),
-    row(
-        "reply lists the part of a waiting report, combo incomplete",
-        &[ReportWaiting],
-        CORRECTED,
-        &[E::ReplyExecution],
-        To(PartReported),
-        Nothing,
-        &[REPLY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Later), rep(Id::Later), rep(Id::Leg)], Id::Leg, E::ReplyExecution),
+        "fills: e1 +fee",
+        &[REPLY, POLICY_EITHER_ORDER],
+        ex(&[Step::Report], E::ReplyExecution),
     ),
     row(
         "reply repeats an execution",
-        HELD_OR_HANDED_OUT,
-        ALL_COMBOS,
+        &[ExecutionWaiting, Unreported, Reported],
         &[E::ReplyExecution],
         Same,
-        Nothing,
+        "nothing",
         &[REPLY, POLICY_DROP],
-        ex(&[exec(Id::Plain)], Id::Plain, E::ReplyExecution),
+        ex(&[Step::Execution], E::ReplyExecution),
     ),
     row(
         "reply lists a report with no execution",
         &[Unknown],
-        ALL_COMBOS,
         &[E::ReplyReport],
         Same,
-        UnpairedReports,
+        "unpaired reports: e1",
         &[REPLY],
-        ex(&[], Id::Plain, E::ReplyReport),
+        ex(&[], E::ReplyReport),
     ),
     row(
         "reply lists the report of a waiting execution",
         &[ExecutionWaiting],
-        NO_COMBO,
         &[E::ReplyReport],
         To(Reported),
-        ReplyFill,
+        "fills: e1 +fee",
         &[REPLY, TIMING],
-        ex(&[exec(Id::Plain)], Id::Plain, E::ReplyReport),
-    ),
-    row(
-        "reply lists the report of a waiting part",
-        &[ExecutionWaiting],
-        OPEN_CORRECTED,
-        &[E::ReplyReport],
-        To(PartReported),
-        Nothing,
-        &[REPLY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Leg)], Id::Leg, E::ReplyReport),
-    ),
-    row(
-        "reply lists the report of a waiting part, completes the combo",
-        &[ExecutionWaiting],
-        CLOSING,
-        &[E::ReplyReport],
-        To(Reported),
-        ReplyComboFill,
-        &[REPLY, POLICY_ASSEMBLY],
-        ex(&[Announce, exec(Id::Combo), exec(Id::Leg)], Id::Leg, E::ReplyReport),
+        ex(&[Step::Execution], E::ReplyReport),
     ),
     row(
         "reply repeats a waiting report",
         &[ReportWaiting],
-        ALL_COMBOS,
         &[E::ReplyReport],
         Same,
-        Nothing,
+        "nothing",
         &[REPLY, POLICY_REPEAT],
-        ex(&[rep(Id::Plain)], Id::Plain, E::ReplyReport),
-    ),
-    row(
-        "reply lists the report of a held part",
-        &[PartHeld],
-        OPEN,
-        &[E::ReplyReport],
-        To(PartReported),
-        Nothing,
-        &[LEG_FIRST],
-        ex(&[Announce, exec(Id::Combo)], Id::Combo, E::ReplyReport),
-    ),
-    row(
-        "reply repeats a report",
-        &[PartReported, Reported],
-        ALL_COMBOS,
-        &[E::ReplyReport, E::ReplyBoth],
-        Same,
-        Nothing,
-        &[REPLY, POLICY_REPEAT],
-        ex(&[exec(Id::Plain), rep(Id::Plain)], Id::Plain, E::ReplyReport),
+        ex(&[Step::Report], E::ReplyReport),
     ),
     row(
         "reply lists the report after the hand-out",
         &[Unreported],
-        NONE_OPEN,
         &[E::ReplyReport, E::ReplyBoth],
         To(Reported),
-        UnpairedReports,
-        &[REPLY, LEG_FIRST],
-        ex(&[exec(Id::Plain), ExpireAll], Id::Plain, E::ReplyReport),
+        "unpaired reports: e1",
+        &[REPLY],
+        ex(&[Step::Execution, Step::Expire], E::ReplyReport),
     ),
-    Row {
-        logs_gap: true,
-        ..row(
-            "reply lists the report of a superseded revision",
-            &[Superseded],
-            OPEN,
-            &[E::ReplyReport, E::ReplyBoth],
-            Same,
-            Nothing,
-            &[LEG_FIRST],
-            ex(
-                &[Announce, exec(Id::Leg), rep(Id::Leg), exec(Id::Later), rep(Id::Later), ExpireAll],
-                Id::Leg,
-                E::ReplyReport,
-            ),
-        )
-    },
+    row(
+        "reply repeats a report",
+        &[Reported],
+        &[E::ReplyReport, E::ReplyBoth],
+        Same,
+        "nothing",
+        &[REPLY, POLICY_REPEAT],
+        ex(&[Step::Execution, Step::Report], E::ReplyReport),
+    ),
     row(
         "reply lists both",
         &[Unknown, ExecutionWaiting, ReportWaiting],
-        NO_COMBO,
         &[E::ReplyBoth],
         To(Reported),
-        ReplyFill,
+        "fills: e1 +fee",
         &[REPLY, TIMING],
-        ex(&[], Id::Plain, E::ReplyBoth),
-    ),
-    row(
-        "reply lists both parts, combo incomplete for the reply",
-        &[Unknown, ReportWaiting],
-        OPEN,
-        &[E::ReplyBoth],
-        To(Reported),
-        UnpairedFills,
-        &[REPLY, LEG_FIRST],
-        ex(&[Announce], Id::Leg, E::ReplyBoth),
-    ),
-    row(
-        "reply lists both parts, completes the combo",
-        &[Unknown, ExecutionWaiting, ReportWaiting],
-        CLOSING,
-        &[E::ReplyBoth],
-        To(Reported),
-        ReplyComboFill,
-        &[REPLY, POLICY_ASSEMBLY],
-        ex(&[Announce, exec(Id::Combo)], Id::Leg, E::ReplyBoth),
-    ),
-    row(
-        "reply lists both parts, combo stays open",
-        &[Unknown, ExecutionWaiting, ReportWaiting],
-        CORRECTED,
-        &[E::ReplyBoth],
-        To(PartReported),
-        Nothing,
-        &[REPLY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Later), rep(Id::Later)], Id::Leg, E::ReplyBoth),
-    ),
-    row(
-        "reply lists both parts of a waiting execution",
-        &[ExecutionWaiting],
-        OPEN,
-        &[E::ReplyBoth],
-        To(PartReported),
-        Nothing,
-        &[REPLY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Leg)], Id::Leg, E::ReplyBoth),
-    ),
-    row(
-        "reply lists both parts of a held part",
-        &[PartHeld],
-        OPEN,
-        &[E::ReplyBoth],
-        To(PartReported),
-        Nothing,
-        &[LEG_FIRST],
-        ex(&[Announce, exec(Id::Combo)], Id::Combo, E::ReplyBoth),
+        ex(&[], E::ReplyBoth),
     ),
     row(
         "memory drops a handed-out id",
-        HANDED_OUT,
-        ALL_COMBOS,
+        &[Unreported, Reported],
         &[E::Eviction],
         To(Unknown),
-        Nothing,
+        "nothing",
         &[MEMORY_BOUND],
-        ex(&[exec(Id::Plain), ExpireAll], Id::Plain, E::Eviction),
+        ex(&[Step::Execution, Step::Expire], E::Eviction),
     ),
     row(
         "memory keeps what waits",
-        &[Unknown, ExecutionWaiting, ReportWaiting, PartHeld, PartReported],
-        ALL_COMBOS,
+        &[Unknown, ExecutionWaiting, ReportWaiting],
         &[E::Eviction],
         Same,
-        Nothing,
+        "nothing",
         &[MEMORY_BOUND],
-        ex(&[exec(Id::Plain)], Id::Plain, E::Eviction),
-    ),
-    row(
-        "last leg completes the combo of a held part",
-        &[PartHeld],
-        OPEN,
-        &[E::MissingPart],
-        To(Unreported),
-        PairedCombo,
-        &[POLICY_ASSEMBLY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Combo)], Id::Combo, E::MissingPart),
-    ),
-    row(
-        "combo-level execution completes the combo of a reported part",
-        &[PartReported],
-        OPEN,
-        &[E::MissingPart],
-        To(Reported),
-        ComboFill,
-        &[POLICY_ASSEMBLY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Leg), rep(Id::Leg)], Id::Leg, E::MissingPart),
-    ),
-    row(
-        "combo-level execution completes a corrected combo",
-        &[PartReported, ExecutionWaiting],
-        CORRECTED,
-        &[E::MissingPart],
-        To(Superseded),
-        ComboFill,
-        &[POLICY_ASSEMBLY, LEG_FIRST],
-        ex(
-            &[Announce, exec(Id::Later), rep(Id::Later), exec(Id::Leg), rep(Id::Leg)],
-            Id::Leg,
-            E::MissingPart,
-        ),
-    ),
-    row(
-        "combo-level execution completes a corrected combo of another id",
-        &[Unknown, ReportWaiting],
-        CORRECTED,
-        &[E::MissingPart],
-        Same,
-        ComboFill,
-        &[POLICY_ASSEMBLY, LEG_FIRST],
-        ex(&[Announce, exec(Id::Later), rep(Id::Later)], Id::Leg, E::MissingPart),
-    ),
-    row(
-        "combo-level execution leaves an open combo incomplete",
-        &[Unknown, ExecutionWaiting, ReportWaiting, Unreported, Reported, Superseded],
-        OPEN,
-        &[E::MissingPart],
-        Same,
-        Nothing,
-        &[POLICY_ASSEMBLY, LEG_FIRST],
-        ex(&[Announce], Id::Leg, E::MissingPart),
+        ex(&[Step::Execution], E::Eviction),
     ),
 ];
 
-const NO_COMBO_PART: &str = "a part is held only for a combo announced with `add_combo`";
-const COMPLETE_AT_ONCE: &str = "a combo that holds all its parts is handed out at once, so none waits in one";
-const FINISHED_COMBO: &str = "the combo that handed it out is finished, and an open combo gives the same row";
-const NO_MISSING_PART: &str = "no combo is missing a part";
-
-/// States, combos and events of the cells no scenario reaches, and why.
-type Unreachable = (&'static [S], &'static [C], &'static [E], &'static str);
-
-const UNREACHABLE: &[Unreachable] = &[
-    (&[PartHeld, PartReported], NO_COMBO, EVENTS_ALL, NO_COMBO_PART),
-    (&[PartHeld], CLOSING_CORRECTED, EVENTS_ALL, COMPLETE_AT_ONCE),
-    (&[PartReported], CLOSING, EVENTS_ALL, COMPLETE_AT_ONCE),
-    (&[Unreported, Reported], CLOSING_CORRECTED, EVENTS_ALL, FINISHED_COMBO),
-    (
-        &[Superseded],
-        &[C::None, C::Closing, C::Corrected],
-        EVENTS_ALL,
-        "only a combo's earlier leg revision is superseded, when the combo is handed out",
-    ),
-    (
-        &[Unknown, ExecutionWaiting, ReportWaiting],
-        &[C::None, C::Closing],
-        &[E::MissingPart],
-        NO_MISSING_PART,
-    ),
-    (&[Unreported, Reported], NO_COMBO, &[E::MissingPart], NO_MISSING_PART),
-];
-
-const EVENTS_ALL: &[E] = EVENTS;
-
-const GAP: &str = "spec gap: fill matcher: state superseded, event report";
-
-fn matching(state: S, combo: C, on: E) -> Vec<&'static Row> {
+fn matching(state: S, on: E) -> Vec<&'static Row> {
     ROWS.iter()
-        .filter(|row| row.states.contains(&state) && row.combos.contains(&combo) && row.events.contains(&on))
+        .filter(|row| row.states.contains(&state) && row.events.contains(&on))
         .collect()
 }
 
-fn unreachable_reasons(state: S, combo: C, on: E) -> Vec<&'static str> {
-    UNREACHABLE
-        .iter()
-        .filter(|(states, combos, events, _)| states.contains(&state) && combos.contains(&combo) && events.contains(&on))
-        .map(|(.., why)| *why)
-        .collect()
-}
-
-fn expected(row: &Row, state: S) -> (S, Out) {
+fn expected(row: &Row, state: S) -> (S, &'static str) {
     match row.next {
-        Same => (state, row.out),
-        To(next) => (next, row.out),
+        Same => (state, row.result),
+        To(next) => (next, row.result),
     }
 }
 
 #[test]
-fn every_state_combo_and_event_is_one_row_or_unreachable() {
+fn every_state_and_event_of_one_execution_is_one_row() {
     for &state in STATES {
-        for &combo in COMBOS {
-            for &on in EVENTS {
-                let rows = matching(state, combo, on);
-                let reasons = unreachable_reasons(state, combo, on);
-                let observed = observe(state, combo, on);
-                if observed.is_none() {
-                    assert_eq!(reasons.len(), 1, "{state:?} {combo:?} {on:?}: no scenario, {reasons:?}");
-                    continue;
-                }
-                assert_eq!(
-                    rows.len() + reasons.len(),
-                    1,
-                    "{state:?} {combo:?} {on:?}: {} rows, {reasons:?}",
-                    rows.len()
-                );
-                if let (Some(row), Some((next, out, gaps))) = (rows.first(), observed) {
-                    assert_eq!((next, out), expected(row, state), "{state:?} {combo:?} {on:?}: row {:?}", row.name);
-                    let gaps_expected: Vec<&str> = if row.logs_gap { vec![GAP] } else { Vec::new() };
-                    assert_eq!(gaps, gaps_expected, "{state:?} {combo:?} {on:?}: row {:?}", row.name);
-                }
-            }
+        for &on in EVENTS {
+            let rows = matching(state, on);
+            assert_eq!(rows.len(), 1, "{state:?} {on:?}: {} rows", rows.len());
+            let mut scenario = build(state);
+            assert_eq!(state_of(&scenario.matcher, Id::Plain), state, "{state:?} is built");
+            let result = apply(&mut scenario, on);
+            let next = state_of(&scenario.matcher, Id::Plain);
+            assert_eq!(
+                (next, result.as_str()),
+                expected(rows[0], state),
+                "{state:?} {on:?}: row {:?}",
+                rows[0].name
+            );
         }
     }
 }
 
+/// A rule that expects no report hands the execution out as the expiry does.
 #[test]
-fn states_without_a_scenario_are_the_unreachable_ones() {
-    for &state in STATES {
-        for &combo in COMBOS {
-            let listed = EVENTS.iter().all(|&on| !unreachable_reasons(state, combo, on).is_empty());
-            assert_eq!(build(state, combo).is_none(), listed, "{state:?} {combo:?}");
-        }
+fn an_execution_handed_out_by_the_rule_behaves_as_one_handed_out_by_the_expiry() {
+    for &on in EVENTS {
+        let mut by_expiry = build(Unreported);
+        let mut by_rule = Scenario::new(false);
+        assert_eq!(by_rule.execution_bare(Id::Plain), "fill e1");
+        assert_eq!(state_of(&by_rule.matcher, Id::Plain), Unreported);
+        let by_expiry_result = apply(&mut by_expiry, on);
+        let by_rule_result = apply(&mut by_rule, on);
+        assert_eq!(by_rule_result, by_expiry_result, "{on:?}");
+        assert_eq!(state_of(&by_rule.matcher, Id::Plain), state_of(&by_expiry.matcher, Id::Plain), "{on:?}");
     }
-}
-
-fn id(id: Id) -> &'static str {
-    match id {
-        Id::Plain => PLAIN,
-        Id::Combo => COMBO,
-        Id::Leg => LEG,
-        Id::Later => LATER,
-    }
-}
-
-fn run_example(example: Example) -> (S, S, Out, Vec<String>) {
-    let mut scenario = Scenario {
-        matcher: FillMatcher::new().memory(MEMORY),
-        start: Instant::now(),
-        id: id(example.subject),
-    };
-    for step in example.steps {
-        match *step {
-            Step::Announce => scenario.matcher.add_combo(
-                PERM,
-                &[ComboLeg {
-                    contract_id: LEG_CONTRACT,
-                    ratio: 1,
-                    ..Default::default()
-                }],
-            ),
-            Step::Execution(who) => {
-                scenario.push(id(who));
-            }
-            Step::Report(who) => {
-                scenario.report(id(who));
-            }
-            Step::ExpireAll => scenario.expire_all(),
-        }
-    }
-    let before = state_of(&scenario.matcher, scenario.id);
-    take_gaps();
-    let out = apply(&mut scenario, example.on);
-    (before, state_of(&scenario.matcher, scenario.id), out, take_gaps())
 }
 
 #[test]
 fn each_row_has_an_example_that_holds() {
     for row in ROWS {
-        let (before, after, out, gaps) = run_example(row.example);
+        let mut scenario = Scenario::new(false);
+        run(&mut scenario, row.example.steps);
+        let before = state_of(&scenario.matcher, Id::Plain);
+        let result = apply(&mut scenario, row.example.on);
+        let next = state_of(&scenario.matcher, Id::Plain);
         assert!(row.states.contains(&before), "{}: the example starts in {before:?}", row.name);
-        assert!(
-            row.events.contains(&row.example.on),
-            "{}: the example's event {:?}",
-            row.name,
-            row.example.on
+        assert!(row.events.contains(&row.example.on), "{}: the example's event", row.name);
+        assert_eq!((next, result.as_str()), expected(row, before), "{}", row.name);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Arrival {
+    Execution(Id),
+    ExecutionBare(Id),
+    Report(Id),
+    Expire,
+    PutBack(Id),
+    Reply(&'static [Item]),
+}
+
+struct Sequence {
+    name: &'static str,
+    announced: bool,
+    arrivals: &'static [Arrival],
+    results: &'static [&'static str],
+    after: &'static str,
+    evidence: &'static [&'static str],
+}
+
+fn arrive(scenario: &mut Scenario, arrival: Arrival) -> String {
+    match arrival {
+        Arrival::Execution(id) => scenario.execution(id),
+        Arrival::ExecutionBare(id) => scenario.execution_bare(id),
+        Arrival::Report(id) => scenario.report(id),
+        Arrival::Expire => scenario.expire(),
+        Arrival::PutBack(id) => scenario.put_back(id),
+        Arrival::Reply(items) => scenario.reply(items),
+    }
+}
+
+fn mentioned(arrivals: &[Arrival]) -> Vec<Id> {
+    let mut ids = Vec::new();
+    let mut add = |id: Id| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    for arrival in arrivals {
+        match *arrival {
+            Arrival::Execution(id) | Arrival::ExecutionBare(id) | Arrival::Report(id) | Arrival::PutBack(id) => add(id),
+            Arrival::Reply(items) => {
+                for item in items {
+                    match *item {
+                        Item::Execution(id) | Item::Report(id) => add(id),
+                    }
+                }
+            }
+            Arrival::Expire => {}
+        }
+    }
+    IDS.into_iter().filter(|id| ids.contains(id)).collect()
+}
+
+fn after_text(scenario: &Scenario, ids: &[Id]) -> String {
+    ids.iter()
+        .map(|&id| format!("{}: {}", id.name(), state_name(state_of(&scenario.matcher, id))))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn play(sequence: &Sequence) -> (Vec<String>, String) {
+    let mut scenario = Scenario::new(sequence.announced);
+    let results = sequence.arrivals.iter().map(|&arrival| arrive(&mut scenario, arrival)).collect();
+    (results, after_text(&scenario, &mentioned(sequence.arrivals)))
+}
+
+use Arrival::{Execution as Exec, ExecutionBare as ExecBare, Expire, PutBack, Reply, Report as Rep};
+use Id::{Combo, Leg1, Leg2, Revision};
+use Item::{Execution as ReplyExec, Report as ReplyRep};
+
+const REPLAY: &[Item] = &[ReplyExec(Combo), ReplyExec(Leg1), ReplyExec(Leg2), ReplyRep(Leg1), ReplyRep(Leg2)];
+const REPLAY_WITHOUT_LAST_REPORT: &[Item] = &[ReplyExec(Combo), ReplyExec(Leg1), ReplyExec(Leg2), ReplyRep(Leg1)];
+const REPLAY_WITH_REVISION: &[Item] = &[
+    ReplyExec(Combo),
+    ReplyExec(Leg1),
+    ReplyRep(Leg1),
+    ReplyExec(Revision),
+    ReplyRep(Revision),
+    ReplyExec(Leg2),
+    ReplyRep(Leg2),
+];
+const REPLAY_WITH_REVISION_NO_FIRST_REPORT: &[Item] = &[
+    ReplyExec(Combo),
+    ReplyExec(Leg1),
+    ReplyExec(Revision),
+    ReplyRep(Revision),
+    ReplyExec(Leg2),
+    ReplyRep(Leg2),
+];
+const REPLAY_LEG_1_REPORT: &[Item] = &[ReplyRep(Leg1)];
+
+const SEQUENCES: &[Sequence] = &[
+    Sequence {
+        name: "recorded order",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Rep(Leg1), Rep(Leg2)],
+        results: &["nothing", "nothing", "nothing", "ComboPending", "Paired: combo [leg 1 +fee, leg 2 +fee]"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[COMBOS_RECORDED, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "reports in the other order",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Rep(Leg2), Rep(Leg1)],
+        results: &["nothing", "nothing", "nothing", "ComboPending", "Paired: combo [leg 2 +fee, leg 1 +fee]"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[POLICY_ANY_ORDER, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "first report before the second leg's execution",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Rep(Leg1), Exec(Leg2), Rep(Leg2)],
+        results: &["nothing", "nothing", "ComboPending", "nothing", "Paired: combo [leg 1 +fee, leg 2 +fee]"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[POLICY_ANY_ORDER, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "reports before the legs",
+        announced: true,
+        arrivals: &[Exec(Combo), Rep(Leg1), Rep(Leg2), Exec(Leg1), Exec(Leg2)],
+        results: &["nothing", "Waiting", "Waiting", "nothing", "fill combo [leg 1 +fee, leg 2 +fee]"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[COMBOS_RECORDED, POLICY_ANY_ORDER, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "reports before all executions",
+        announced: true,
+        arrivals: &[Rep(Leg1), Rep(Leg2), Exec(Combo), Exec(Leg1), Exec(Leg2)],
+        results: &["Waiting", "Waiting", "nothing", "nothing", "fill combo [leg 1 +fee, leg 2 +fee]"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[COMBOS_RECORDED, POLICY_ANY_ORDER, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "legs before the combo-level execution",
+        announced: true,
+        arrivals: &[Exec(Leg1), Exec(Leg2), Rep(Leg1), Rep(Leg2), Exec(Combo)],
+        results: &[
+            "nothing",
+            "nothing",
+            "ComboPending",
+            "ComboPending",
+            "fill combo [leg 1 +fee, leg 2 +fee]",
+        ],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[OBSERVE_COMBOS, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "a leg that expects no report",
+        announced: true,
+        arrivals: &[Exec(Combo), ExecBare(Leg1), Exec(Leg2), Rep(Leg2)],
+        results: &["nothing", "nothing", "nothing", "Paired: combo [leg 1, leg 2 +fee]"],
+        after: "combo: handed out, no report; leg 1: handed out, no report; leg 2: handed out, reported",
+        evidence: &[EXERCISE, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "a report for the combo-level execution",
+        announced: true,
+        arrivals: &[Exec(Combo), Rep(Combo), Exec(Leg1), Exec(Leg2), Rep(Leg1), Rep(Leg2)],
+        results: &[
+            "nothing",
+            "ComboPending",
+            "nothing",
+            "nothing",
+            "ComboPending",
+            "Paired: combo +fee [leg 1 +fee, leg 2 +fee]",
+        ],
+        after: "combo: handed out, reported; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[OBSERVE_COMBOS, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "not announced",
+        announced: false,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Rep(Leg1), Rep(Leg2)],
+        results: &["fill combo", "nothing", "nothing", "Paired: leg 1 +fee", "Paired: leg 2 +fee"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[COMBOS_RECORDED, POLICY_SEPARATE],
+    },
+    Sequence {
+        name: "expiry after the combo-level execution",
+        announced: true,
+        arrivals: &[Exec(Combo), Expire],
+        results: &["nothing", "unpaired fills: combo"],
+        after: "combo: handed out, no report",
+        evidence: &[COMBOS_RECORDED, POLICY_EXPIRY],
+    },
+    Sequence {
+        name: "expiry after the first leg",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Expire],
+        results: &["nothing", "nothing", "unpaired fills: combo [leg 1]"],
+        after: "combo: handed out, no report; leg 1: handed out, no report",
+        evidence: &[COMBOS_RECORDED, POLICY_EXPIRY],
+    },
+    Sequence {
+        name: "expiry after both legs",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Expire],
+        results: &["nothing", "nothing", "nothing", "unpaired fills: combo [leg 1, leg 2]"],
+        after: "combo: handed out, no report; leg 1: handed out, no report; leg 2: handed out, no report",
+        evidence: &[COMBOS_RECORDED, POLICY_EXPIRY],
+    },
+    Sequence {
+        name: "expiry after the first report, then the second report",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Rep(Leg1), Expire, Rep(Leg2)],
+        results: &[
+            "nothing",
+            "nothing",
+            "nothing",
+            "ComboPending",
+            "unpaired fills: combo [leg 1 +fee, leg 2]",
+            "Late",
+        ],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[COMBOS_RECORDED, POLICY_EXPIRY],
+    },
+    Sequence {
+        name: "expiry after the combo is complete",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Rep(Leg1), Rep(Leg2), Expire],
+        results: &[
+            "nothing",
+            "nothing",
+            "nothing",
+            "ComboPending",
+            "Paired: combo [leg 1 +fee, leg 2 +fee]",
+            "nothing",
+        ],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[COMBOS_RECORDED, POLICY_EXPIRY],
+    },
+    Sequence {
+        name: "reports only",
+        announced: true,
+        arrivals: &[Rep(Leg1), Rep(Leg2), Expire],
+        results: &["Waiting", "Waiting", "unpaired reports: leg 1, leg 2"],
+        after: "leg 1: unknown; leg 2: unknown",
+        evidence: &[COMBOS_RECORDED, POLICY_EXPIRY],
+    },
+    Sequence {
+        name: "a leg expires before the combo-level execution",
+        announced: true,
+        arrivals: &[Exec(Leg1), Expire, Exec(Combo), Expire],
+        results: &["nothing", "unpaired fills: leg 1", "nothing", "unpaired fills: combo"],
+        after: "combo: handed out, no report; leg 1: handed out, no report",
+        evidence: &[OBSERVE_COMBOS, POLICY_EXPIRY],
+    },
+    Sequence {
+        name: "put back a leg handed out with its combo",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Expire, PutBack(Leg1), Rep(Leg1)],
+        results: &[
+            "nothing",
+            "nothing",
+            "nothing",
+            "unpaired fills: combo [leg 1, leg 2]",
+            "taken back",
+            "ComboPending",
+        ],
+        after: "combo: handed out, no report; leg 1: held, reported; leg 2: handed out, no report",
+        evidence: &[POLICY_PUT_BACK],
+    },
+    Sequence {
+        name: "reply, not announced",
+        announced: false,
+        arrivals: &[Reply(REPLAY)],
+        results: &["fills: combo [leg 1 +fee, leg 2 +fee]"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[REPLY, COMBOS_RECORDED],
+    },
+    Sequence {
+        name: "reply, announced",
+        announced: true,
+        arrivals: &[Reply(REPLAY)],
+        results: &["fills: combo [leg 1 +fee, leg 2 +fee]"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[REPLY, COMBOS_RECORDED],
+    },
+    Sequence {
+        name: "reply without the last report, then the report",
+        announced: false,
+        arrivals: &[Reply(REPLAY_WITHOUT_LAST_REPORT), Rep(Leg2)],
+        results: &["unpaired fills: combo [leg 1 +fee, leg 2]", "Late"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[REPLY, COMBOS_RECORDED],
+    },
+    Sequence {
+        name: "reply after live parts",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Rep(Leg1), Reply(REPLAY)],
+        results: &["nothing", "nothing", "nothing", "ComboPending", "fills: combo [leg 1 +fee, leg 2 +fee]"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[REPLY, COMBOS_RECORDED],
+    },
+    Sequence {
+        name: "a revision replaces a reported leg",
+        announced: true,
+        arrivals: &[
+            Exec(Combo),
+            Exec(Leg1),
+            Rep(Leg1),
+            Exec(Revision),
+            Rep(Revision),
+            Exec(Leg2),
+            Rep(Leg2),
+            Rep(Leg1),
+            Rep(Leg1),
+        ],
+        results: &[
+            "nothing",
+            "nothing",
+            "ComboPending",
+            "nothing",
+            "ComboPending",
+            "nothing",
+            "Paired: combo [leg 1 revision +fee, leg 2 +fee]",
+            "Duplicate",
+            "Duplicate",
+        ],
+        after: "combo: handed out, no report; leg 1: superseded, reported; leg 2: handed out, reported; leg 1 revision: handed out, reported",
+        evidence: &[OBSERVE_COMBOS, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "a revision replaces a leg with no report",
+        announced: true,
+        arrivals: &[
+            Exec(Combo),
+            Exec(Leg1),
+            Exec(Revision),
+            Rep(Revision),
+            Exec(Leg2),
+            Rep(Leg2),
+            Rep(Leg1),
+            Rep(Leg1),
+        ],
+        results: &[
+            "nothing",
+            "nothing",
+            "nothing",
+            "ComboPending",
+            "nothing",
+            "Paired: combo [leg 1 revision +fee, leg 2 +fee]",
+            "Duplicate; spec gap",
+            "Duplicate",
+        ],
+        after: "combo: handed out, no report; leg 1: superseded, reported; leg 2: handed out, reported; leg 1 revision: handed out, reported",
+        evidence: &[OBSERVE_COMBOS, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "a revision replaces a leg while the other leg is reported",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg2), Rep(Leg2), Exec(Leg1), Exec(Revision), Rep(Revision), Rep(Leg1)],
+        results: &[
+            "nothing",
+            "nothing",
+            "ComboPending",
+            "nothing",
+            "nothing",
+            "Paired: combo [leg 2 +fee, leg 1 revision +fee]",
+            "Duplicate; spec gap",
+        ],
+        after: "combo: handed out, no report; leg 1: superseded, reported; leg 2: handed out, reported; leg 1 revision: handed out, reported",
+        evidence: &[OBSERVE_COMBOS, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "a revision replaces a reported leg at the expiry",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Rep(Leg1), Exec(Revision), Rep(Revision), Expire, Rep(Leg1)],
+        results: &[
+            "nothing",
+            "nothing",
+            "ComboPending",
+            "nothing",
+            "ComboPending",
+            "unpaired fills: combo [leg 1 revision +fee]",
+            "Duplicate",
+        ],
+        after: "combo: handed out, no report; leg 1: superseded, reported; leg 1 revision: handed out, reported",
+        evidence: &[OBSERVE_COMBOS, POLICY_EXPIRY],
+    },
+    Sequence {
+        name: "a revision replaces a leg with no report at the expiry",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Revision), Rep(Revision), Expire, Rep(Leg1), Rep(Leg1)],
+        results: &[
+            "nothing",
+            "nothing",
+            "nothing",
+            "ComboPending",
+            "unpaired fills: combo [leg 1 revision +fee]",
+            "Duplicate; spec gap",
+            "Duplicate",
+        ],
+        after: "combo: handed out, no report; leg 1: superseded, reported; leg 1 revision: handed out, reported",
+        evidence: &[OBSERVE_COMBOS, POLICY_EXPIRY],
+    },
+    Sequence {
+        name: "reply with a revision, twice",
+        announced: false,
+        arrivals: &[Reply(REPLAY_WITH_REVISION), Reply(REPLAY_WITH_REVISION)],
+        results: &["fills: combo [leg 1 revision +fee, leg 2 +fee]", "nothing"],
+        after: "combo: handed out, no report; leg 1: superseded, reported; leg 2: handed out, reported; leg 1 revision: handed out, reported",
+        evidence: &[OBSERVE_COMBOS, REPLY],
+    },
+    Sequence {
+        name: "reply with a revision and no report for the replaced leg",
+        announced: false,
+        arrivals: &[
+            Reply(REPLAY_WITH_REVISION_NO_FIRST_REPORT),
+            Reply(REPLAY_LEG_1_REPORT),
+            Reply(REPLAY_LEG_1_REPORT),
+        ],
+        results: &["fills: combo [leg 1 revision +fee, leg 2 +fee]", "nothing; spec gap", "nothing"],
+        after: "combo: handed out, no report; leg 1: superseded, reported; leg 2: handed out, reported; leg 1 revision: handed out, reported",
+        evidence: &[OBSERVE_COMBOS, REPLY],
+    },
+];
+
+#[test]
+fn every_sequence_returns_and_ends_as_its_row_says() {
+    for sequence in SEQUENCES {
+        assert_eq!(
+            sequence.results.len(),
+            sequence.arrivals.len(),
+            "{}: one result per arrival",
+            sequence.name
         );
-        assert_eq!((after, out), expected(row, before), "{}", row.name);
-        assert_eq!(gaps.len(), usize::from(row.logs_gap), "{}: {gaps:?}", row.name);
+        let (results, after) = play(sequence);
+        assert_eq!(results, sequence.results, "{}", sequence.name);
+        assert_eq!(after, sequence.after, "{}", sequence.name);
+    }
+}
+
+/// A call before the expiry changes nothing, after every arrival of every sequence.
+#[test]
+fn a_call_before_the_expiry_changes_nothing_in_any_sequence() {
+    for sequence in SEQUENCES {
+        let ids = mentioned(sequence.arrivals);
+        for prefix in 0..=sequence.arrivals.len() {
+            let mut scenario = Scenario::new(sequence.announced);
+            for &arrival in &sequence.arrivals[..prefix] {
+                arrive(&mut scenario, arrival);
+            }
+            let held = after_text(&scenario, &ids);
+            assert_eq!(scenario.before_expiry(), "nothing", "{} after {prefix} arrivals", sequence.name);
+            assert_eq!(after_text(&scenario, &ids), held, "{} after {prefix} arrivals", sequence.name);
+        }
     }
 }
 
@@ -1259,147 +1238,7 @@ fn rows_cite_evidence() {
     for row in ROWS {
         spec_evidence::check(row.name, row.evidence);
     }
-}
-
-fn state_name(state: S) -> &'static str {
-    match state {
-        Unknown => "unknown",
-        ExecutionWaiting => "execution waiting",
-        ReportWaiting => "report waiting",
-        PartHeld => "part held",
-        PartReported => "part reported",
-        Unreported => "handed out, no report",
-        Reported => "handed out, reported",
-        Superseded => "superseded",
+    for sequence in SEQUENCES {
+        spec_evidence::check(sequence.name, sequence.evidence);
     }
-}
-
-fn combo_name(combo: C) -> &'static str {
-    match combo {
-        C::None => "none",
-        C::Open => "open",
-        C::Closing => "closing",
-        C::Corrected => "corrected",
-    }
-}
-
-fn event_name(on: E) -> &'static str {
-    match on {
-        E::Execution => "execution",
-        E::ExecutionBare => "execution, no report expected",
-        E::Report => "report",
-        E::Expiry => "expiry",
-        E::BeforeExpiry => "before expiry",
-        E::PutBack => "put back",
-        E::ReplyExecution => "reply lists the execution",
-        E::ReplyReport => "reply lists the report",
-        E::ReplyBoth => "reply lists both",
-        E::Eviction => "eviction",
-        E::MissingPart => "missing part arrives",
-    }
-}
-
-fn out_name(out: Out) -> &'static str {
-    match out {
-        Nothing => "nothing returned",
-        Filled => "returns the fill with its report",
-        FillBare => "returns the fill without a commission",
-        ComboFill => "returns the combo fill",
-        Waiting => "`ReportMatch::Waiting`",
-        Paired => "`ReportMatch::Paired`",
-        PairedCombo => "`ReportMatch::Paired` with the combo fill",
-        ComboPending => "`ReportMatch::ComboPending`",
-        Late => "`ReportMatch::Late`",
-        Duplicate => "`ReportMatch::Duplicate`",
-        UnpairedExecutions => "in `Unpaired::executions`",
-        UnpairedReports => "in `Unpaired::reports`",
-        UnpairedFills => "in a combo fill of `Unpaired::fills`",
-        UnpairedFillsOther => "`Unpaired::fills` holds a combo fill without it",
-        TakenBack => "`put_back` returns `None`",
-        GivenBack => "`put_back` returns the execution",
-        ReplyFill => "in the reply's fills",
-        ReplyFillBare => "in the reply's fills without a commission",
-        ReplyComboFill => "in a combo fill of the reply's fills",
-    }
-}
-
-fn step_name(step: Step) -> String {
-    let who = |who| match who {
-        Id::Plain => "`e1`",
-        Id::Combo => "the combo-level execution",
-        Id::Leg => "the leg",
-        Id::Later => "a later revision of the leg",
-    };
-    match step {
-        Step::Announce => "announce the combo".to_string(),
-        Step::Execution(who_) => format!("execution of {}", who(who_)),
-        Step::Report(who_) => format!("report of {}", who(who_)),
-        Step::ExpireAll => "expire all".to_string(),
-    }
-}
-
-fn example_name(example: Example) -> String {
-    let subject = match example.subject {
-        Id::Plain => "`e1`",
-        Id::Combo => "the combo-level execution",
-        Id::Leg => "the leg",
-        Id::Later => "a later revision of the leg",
-    };
-    let mut parts: Vec<String> = example.steps.iter().map(|&step| step_name(step)).collect();
-    parts.push(format!("then {} for {subject}", event_name(example.on)));
-    parts.join("; ")
-}
-
-fn joined<T: Copy>(items: &[T], all: &[T], name: impl Fn(T) -> &'static str) -> String {
-    if items.len() == all.len() {
-        "any".to_string()
-    } else {
-        items.iter().map(|&item| name(item)).collect::<Vec<_>>().join("<br>")
-    }
-}
-
-fn render_rows() -> String {
-    let mut table = String::from(
-        "| Rule | State | Combo | Event | Next state | Result | Example | Evidence |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
-    );
-    for row in ROWS {
-        let next = match row.next {
-            Same => "same",
-            To(next) => state_name(next),
-        };
-        let gap = if row.logs_gap { "; log a spec gap" } else { "" };
-        table += &format!(
-            "| {} | {} | {} | {} | {next} | {}{gap} | {} | {} |\n",
-            row.name,
-            joined(row.states, STATES, state_name),
-            joined(row.combos, COMBOS, combo_name),
-            joined(row.events, EVENTS, event_name),
-            out_name(row.out),
-            example_name(row.example),
-            spec_evidence::cell(row.evidence)
-        );
-    }
-    table
-}
-
-fn render_unreachable() -> String {
-    let mut table = format!(
-        "<details>\n<summary>The {} groups of cells no scenario reaches</summary>\n\n| State | Combo | Event | Why |\n| --- | --- | --- | --- |\n",
-        UNREACHABLE.len()
-    );
-    for (states, combos, events, why) in UNREACHABLE {
-        table += &format!(
-            "| {} | {} | {} | {why} |\n",
-            joined(states, STATES, state_name),
-            joined(combos, COMBOS, combo_name),
-            joined(events, EVENTS, event_name)
-        );
-    }
-    table + "\n</details>\n"
-}
-
-#[test]
-fn docs_mirror_the_table() {
-    spec_evidence::assert_mirrored("fill matcher", &render_rows());
-    spec_evidence::assert_mirrored("fill matcher unreachable", &render_unreachable());
 }

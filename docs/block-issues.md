@@ -230,14 +230,17 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
   Also cancel a working order from another client id: 10147, as for a held order?
 - **When:** needs FX open.
 
-### Record corrected leg executions, a leg before its combo-level execution, and a combo-level report
+### Observe combo fills with a raw capture for corrections, a leg before its combo-level execution, and a combo-level report
 
-- **Rows:** fill matcher: a leg whose execution or report arrives before the combo-level execution,
-  a later revision of a leg execution (an id ending `.02`) with its report, a report for the
-  combo-level execution, and a report for a superseded revision (it logs a spec gap).
-- **Run on paper TWS:** run `orders_combo_fills` with `IBAPI_RAW_CAPTURE_DIR` set on combo orders
-  with partial fills, and modify a working combo order's quantity between fills. For each fill
-  record the order of the combo-level execution, the leg executions and their reports, whether
-  any execution id ends in a revision other than `.01`, and whether TWS sends a report for the
-  combo-level execution or for an earlier revision.
-- **When:** a trading day with a fill; CME futures combos trade almost around the clock.
+- **Rows:** fill matcher, combos: a leg's execution or report that arrives before the combo-level
+  execution, a report for the combo-level execution, a later revision of a leg execution (an id
+  ending in a suffix above `.01`) with its report, and a report for a superseded revision (it logs
+  a spec gap when no report for that revision came before).
+- **Observe on paper TWS:** over a trading day, let combo orders fill in several parts with
+  `IBAPI_RAW_CAPTURE_DIR` set to keep the raw inbound stream, and read `executions` after each
+  fill. For each fill record the order in which the combo-level execution, the leg executions and
+  their reports arrive, and whether any leg frame comes first or a report comes for the
+  combo-level execution. Look for execution ids that end in a revision above `.01`. No run
+  causes a correction: modifying a working order gives its later fills a new second id field,
+  not a revision, so a correction can be recorded only when IB issues one.
+- **When:** a trading day with combo fills. CME futures combos trade almost around the clock.

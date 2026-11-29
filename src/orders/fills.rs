@@ -219,8 +219,9 @@ pub enum ReportMatch {
     /// remembers that it has now seen a report for the execution.
     Late(CommissionAndFeesReport),
     /// A report for an execution that already has one: paired, or answered as `Late` before.
-    /// Also a report for a superseded combo leg revision (which logs a spec gap) or a second
-    /// copy of a waiting report. The matcher does not keep it.
+    /// Also a report for a superseded combo leg revision (which logs a spec gap when no report
+    /// for that revision came before) or a second copy of a waiting report. The matcher does
+    /// not keep it.
     Duplicate(CommissionAndFeesReport),
 }
 
@@ -228,7 +229,7 @@ pub enum ReportMatch {
 enum Handout {
     Unreported { arrived: Instant },
     Reported,
-    Superseded,
+    Superseded { reported: bool },
 }
 
 /// An in-progress combo fill and its announced leg ratios. Parts waiting for commission stay
@@ -394,10 +395,10 @@ fn fill_key(execution_id: &str) -> &str {
 ///
 /// # State table
 ///
-/// What the matcher does with one execution id, for each state it can be in and each event, is
-/// the "Fill matcher" table in `docs/state-machines.md`, with the evidence for each row. A test
-/// compares every row with the matcher. A report for a combo leg revision that a later revision
-/// superseded logs a warning that starts with `spec gap:`.
+/// The "Fill matcher" section of `docs/state-machines.md` has what the matcher does with one
+/// execution and its report, and with the parts of a combo, each row with its evidence. Tests
+/// run every row through the matcher. A report for a superseded combo leg revision whose own
+/// report never came logs a warning that starts with `spec gap:`.
 ///
 /// # Examples
 ///
@@ -798,8 +799,11 @@ impl FillMatcher {
                     *handout = Handout::Reported;
                     return ReportMatch::Late(report);
                 }
-                Handout::Reported => {}
-                Handout::Superseded => warn_spec_gap("fill matcher", &"superseded", &"report"),
+                Handout::Reported | Handout::Superseded { reported: true } => {}
+                Handout::Superseded { reported: false } => {
+                    *handout = Handout::Superseded { reported: true };
+                    warn_spec_gap("fill matcher", &"superseded, no report", &"report");
+                }
             }
             return ReportMatch::Duplicate(report);
         }
@@ -1142,7 +1146,8 @@ impl FillMatcher {
                         if latest {
                             fill.legs.push(leg);
                         } else {
-                            self.remember(leg.execution.execution.execution_id, Handout::Superseded);
+                            let reported = leg.commission.is_some();
+                            self.remember(leg.execution.execution.execution_id, Handout::Superseded { reported });
                         }
                     }
                 }
@@ -1249,7 +1254,7 @@ impl FillMatcher {
             })
             .collect();
         for (execution, _) in superseded {
-            self.remember(execution.execution.execution_id, Handout::Superseded);
+            self.remember(execution.execution.execution_id, Handout::Superseded { reported: false });
         }
         if let Some((fill, arrived)) = &parts.execution {
             self.remember_fill(fill, *arrived);
@@ -1259,7 +1264,8 @@ impl FillMatcher {
             if *latest {
                 self.remember_fill(leg, *arrived);
             } else {
-                self.remember(leg.execution.execution.execution_id.clone(), Handout::Superseded);
+                let reported = leg.commission.is_some();
+                self.remember(leg.execution.execution.execution_id.clone(), Handout::Superseded { reported });
             }
         }
         parts.into_fills(latest)
