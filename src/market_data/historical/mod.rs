@@ -27,7 +27,8 @@ use crate::common::error_helpers;
 use crate::common::request_helpers::CancellableOneShot;
 use crate::contracts::SecurityType;
 use crate::messages::{
-    IncomingMessages, Notice, ResponseMessage, NO_SECURITY_DEFINITION_CODE, REQUEST_VALIDATION_CODE, WHAT_TO_SHOW_SUBSTITUTED_CODE,
+    IncomingMessages, Notice, ResponseMessage, NO_SECURITY_DEFINITION_CODE, REQUEST_VALIDATION_CODE, SUBSCRIPTION_DISCONNECTED_CODE,
+    WHAT_TO_SHOW_SUBSTITUTED_CODE,
 };
 use crate::protocol::Features;
 use crate::subscriptions::{DecoderContext, StreamDecoder};
@@ -40,6 +41,9 @@ pub use builder::{
     date_spec, tick_anchor, HistoricalDataBuilder, HistoricalScheduleBuilder, HistoricalTicksBetweenBuilder, HistoricalTicksBuilder, PagingStop,
     TicksBetween, TicksBetweenError,
 };
+
+mod completion;
+pub use completion::{BarCompletion, StreamedBar};
 
 pub use super::{QuoteSide, TickAttributeBidAsk, TickAttributeLast, TickBidAsk, TickLast, TickMidpoint};
 
@@ -611,8 +615,9 @@ pub enum HistoricalDataFrame {
     /// window comes in `End`.
     Bars(Vec<Bar>),
     /// The current (incomplete) bar, from `subscribe_with_updates` only. TWS
-    /// resends it every few seconds as it builds, with the same timestamp,
-    /// until a new bar begins.
+    /// sends it just after each 5-second boundary of the wall clock, changed or
+    /// not, with the same timestamp until a new bar begins, and never marks a
+    /// bar as final; [`BarCompletion`] turns the updates into completed bars.
     Update(Bar),
     /// The window TWS served. Follows `Bars`.
     End {
@@ -709,9 +714,15 @@ impl StreamDecoder<HistoricalDataFrame> for HistoricalDataFrame {
     /// ("Source price not supported with live updates"): no frame followed
     /// either for 65 s, and TWS answered the cancel with 366. 162 still
     /// cancels: four of its texts behaved the same, but a pacing violation,
-    /// also a 162, could not be provoked to check.
+    /// also a 162, could not be provoked to check. And 10182, sent when the
+    /// HMDS farm breaks: no frame followed it for 390 s or more, and TWS
+    /// answered the cancel with 366.
     fn rejection_ends_request(notice: &Notice, context: &DecoderContext) -> bool {
-        !context.keep_up_to_date || matches!(notice.code, NO_SECURITY_DEFINITION_CODE | REQUEST_VALIDATION_CODE)
+        !context.keep_up_to_date
+            || matches!(
+                notice.code,
+                NO_SECURITY_DEFINITION_CODE | REQUEST_VALIDATION_CODE | SUBSCRIPTION_DISCONNECTED_CODE
+            )
     }
 
     /// Live: after 10299 TWS sends the bars of the series the error names
