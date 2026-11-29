@@ -721,13 +721,15 @@ executed each leg: the order's exchange for a combo routed to one exchange, the 
 (not `SMART`) for a `SMART` combo. Use it to identify the combo when the order echo is gone, as
 for a previous day's fill.
 
-### Reading what a notice means for an order
+### Reading what a frame means for an order
 
-A notice's code does not always say what became of the order: a 201 rejects a new order and also
-refuses a change to a working one. `orders::order_meaning` reads a notice together with what
-the caller knows of the order, the last status TWS sent for it and the request of its own that TWS
-has not answered, and returns an `OrderMeaning`. `docs/state-machines.md` lists each notice with
-its meaning and the recording behind it.
+A notice's code or a status does not always say what became of the order: a 201 rejects a new
+order and also refuses a change to a working one. `orders::order_meaning` reads a notice or an
+`OrderStatus` together with what the caller knows of the order, the last status TWS sent for it
+and the request of its own that TWS has not answered, and returns an `OrderMeaning`. It gives a
+definite meaning only for the contexts a recording shows; otherwise it returns `Unsettled`, and
+the caller reads the order lists. `docs/state-machines.md` lists each frame with its meaning and
+the recording behind it.
 
 ```rust
 use ibapi::orders::{order_meaning, OrderContext, OrderFrame, OrderMeaning, OrderRequest};
@@ -743,7 +745,8 @@ match order_meaning(OrderFrame::Notice(&notice), &context) {
 ```
 
 The caller keeps `last_status`. A stale status gives a wrong meaning, and the function cannot check
-it. Pass a 1104 only for an order it names (`Notice::pending_order_ids`).
+it. Pass a 1104 only for an order it names (`Notice::pending_order_ids`), and a 355 or 10242, which
+arrive under request id 0, for the order of the one modify that is pending.
 
 ### Concurrent Subscriptions
 ```rust
