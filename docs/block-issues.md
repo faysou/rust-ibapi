@@ -233,14 +233,15 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
 ### A 201 for a working order with no request of the caller pending
 
 - **Rows:** order frames: a 201 after a working status with no request pending is `Unsettled`.
-- **Run on paper TWS:** no run forces it. When a 201 reaches an order whose last status is
-  `PreSubmitted`, `Submitted` or `PendingSubmit` while the caller has no place, modify or cancel
-  unanswered, record the notices and statuses around it and what the order lists show.
+  The library logs a `spec gap: order frames` warning when it meets one.
+- **Run on paper TWS:** no run forces it. When the warning appears, record the notices and
+  statuses around the 201 and what the order lists show.
 - **When:** nothing to schedule; record it when it appears.
 
 ### A 201 that arrives before any status for the order
 
-- **Rows:** order frames: a 201 with no status before it is a rejection TWS holds a record of.
+- **Rows:** order frames: a 201 with no status before it, and no request but a new order pending,
+  is a rejection TWS holds a record of.
 - **Run on paper TWS:** with `IBAPI_RAW_CAPTURE_DIR` set, place an order that TWS rejects with 201
   (an `ext_operator` of 17 letters, as in
   [`ext_operator` and `manual_order_indicator` on orders and cancels](wire-facts/orders.md#ext_operator-and-manual_order_indicator-on-orders-and-cancels))
@@ -249,7 +250,8 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
 
 ### A 404 and a locate hold on the short sale of a hard-to-borrow stock
 
-- **Rows:** order frames: a 404 means the order works, held for a locate.
+- **Rows:** order frames: a 404 means the order works, held for a locate; an `Inactive` status
+  with `why_held` "locate" works the same way.
 - **Run on paper TWS:** during US hours, sell short a stock IB lists as hard to borrow, record the
   notices, the statuses and `why_held` while the order waits, and whether open orders list it;
   then cancel it and record the reply.
@@ -257,8 +259,27 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
 
 ### A 135 for an order id TWS does not know
 
-- **Rows:** order frames: a 135 settles nothing about the order.
+- **Rows:** order frames: a 135 settles nothing about the order. The library logs a
+  `spec gap: order frames` warning when it meets one.
 - **Run on paper TWS:** none known: TWS answered every cancel of an unknown id with 10147
-  ([Cancel refusals](wire-facts/orders.md#cancel-refusals)). Record the notices around a 135
-  when one appears.
+  ([Cancel refusals](wire-facts/orders.md#cancel-refusals)). When the warning appears, record the
+  notices around the 135.
 - **When:** nothing to schedule; record it when it appears.
+
+### A 2109 for an order that outside_rth does not suit
+
+- **Rows:** order frames: a 2109 is an advisory: TWS goes on with the order.
+- **Run on paper TWS:** place a limit order with `outside_rth` set on a contract and in a session
+  where TWS ignores the attribute, and record the notices and statuses, including whether the
+  order works afterwards.
+- **When:** needs a session where the attribute does not apply; a weekday is fine.
+
+### An Inactive status after a refused modify of a working order
+
+- **Rows:** order frames: an `Inactive` status with a modify pending after a working status is
+  `Unsettled`.
+- **Run on paper TWS:** during US regular hours, modify a partly filled order and a resting order
+  with an off-tick price, a size below the filled quantity, and a margin it cannot meet, and
+  record every status after each refusal. Seven variants off-hours showed no `Inactive`
+  ([Refused modifies leave the order working](wire-facts/orders.md#refused-modifies-leave-the-order-working)).
+- **When:** needs a trading day and a fill.
