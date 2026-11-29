@@ -199,6 +199,7 @@ pub struct Unpaired {
 ///     ReportMatch::Waiting => println!("execution not seen yet"),
 ///     ReportMatch::ComboPending => println!("leg paired, the combo fill is not complete"),
 ///     ReportMatch::Late(report) => println!("execution already handed out without it: {report:?}"),
+///     ReportMatch::Pending(report) => println!("fee not computed yet: {report:?}"),
 ///     ReportMatch::Duplicate(report) => println!("already seen: {report:?}"),
 /// }
 /// ```
@@ -220,6 +221,12 @@ pub enum ReportMatch {
     /// [`FillMatcher::take_expired`] or because its rule expects no report. The matcher
     /// remembers that it has now seen a report for the execution.
     Late(CommissionAndFeesReport),
+    /// The report's fee is exactly `-1.0` ([`CommissionAndFeesReport::is_pending`]), IB's
+    /// placeholder for a fee not computed yet. The matcher keeps nothing and changes no state:
+    /// the real report pairs when it comes, and if none comes the execution waits for
+    /// [`FillMatcher::take_expired`] as usual. A real rebate of exactly 1.00 cannot be told
+    /// apart, so it waits for the expiry and its execution is handed out without a fee.
+    Pending(CommissionAndFeesReport),
     /// A report for an execution that already has one: paired, or answered as `Late` before.
     /// Also a report for a superseded combo leg revision (which logs a spec gap when no report
     /// for that revision came before) or a second copy of a waiting report. The matcher does
@@ -355,6 +362,17 @@ fn fill_key(execution_id: &str) -> &str {
 /// [`order_update_stream`](crate::Client::order_update_stream) and again in an
 /// [`executions`](crate::Client::executions) reply.
 ///
+/// # Pending fees
+///
+/// A report whose fee is exactly `-1.0` ([`CommissionAndFeesReport::is_pending`]) is not paired:
+/// push or reply, the matcher answers [`ReportMatch::Pending`] (in a reply, nothing) and keeps
+/// nothing. Users of NautilusTrader report that TWS sends it while the fee is not computed and
+/// the real report later, which pairs as usual. If no real report comes, the execution waits
+/// for [`take_expired`](Self::take_expired) like any other. This crate has not recorded such a
+/// report on the wire. A real rebate of exactly 1.00 has the same fee, so it is told apart from
+/// a pending one by nothing: it waits for the expiry, and its execution is handed out without
+/// a fee.
+///
 /// # Combos
 ///
 /// For each fill of a combo (BAG) order TWS sends one execution for the combo itself, with the
@@ -438,7 +456,7 @@ fn fill_key(execution_id: &str) -> &str {
 ///         SubscriptionItem::Data(OrderUpdate::CommissionAndFeesReport(report)) => match matcher.push_report(report) {
 ///             ReportMatch::Paired(fill) => println!("fill: {fill:?}"),
 ///             ReportMatch::Late(report) => println!("late commission: {report:?}"),
-///             ReportMatch::Waiting | ReportMatch::ComboPending | ReportMatch::Duplicate(_) => {}
+///             ReportMatch::Waiting | ReportMatch::ComboPending | ReportMatch::Pending(_) | ReportMatch::Duplicate(_) => {}
 ///         },
 ///         SubscriptionItem::Data(OrderUpdate::OpenOrder(order)) if !order.contract.combo_legs.is_empty() => {
 ///             matcher.add_combo(order.order.perm_id, &order.contract.combo_legs);
@@ -722,7 +740,8 @@ impl FillMatcher {
     }
 
     /// Adds a commission report: pairs it with its waiting execution, recognizes it as late or
-    /// repeated, or holds it until its execution arrives. See [`ReportMatch`].
+    /// repeated, or holds it until its execution arrives. A report whose fee is exactly `-1.0`
+    /// is [`ReportMatch::Pending`] and changes nothing. See [`ReportMatch`].
     ///
     /// # Examples
     ///
@@ -767,6 +786,9 @@ impl FillMatcher {
     }
 
     fn pair_report(&mut self, report: CommissionAndFeesReport, now: Instant, complete: bool) -> ReportMatch {
+        if report.is_pending() {
+            return ReportMatch::Pending(report);
+        }
         if let Some(index) = self
             .executions
             .iter()
@@ -1045,7 +1067,7 @@ impl FillMatcher {
                         ReportMatch::ComboPending => {
                             combo_report_ids.insert(execution_id);
                         }
-                        ReportMatch::Duplicate(_) => {}
+                        ReportMatch::Duplicate(_) | ReportMatch::Pending(_) => {}
                     }
                 }
             }

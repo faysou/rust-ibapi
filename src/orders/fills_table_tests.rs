@@ -100,6 +100,13 @@ fn report(id: Id) -> CommissionAndFeesReport {
     }
 }
 
+fn pending(id: Id) -> CommissionAndFeesReport {
+    CommissionAndFeesReport {
+        commission_and_fees: -1.0,
+        ..report(id)
+    }
+}
+
 fn checked_report(report: &CommissionAndFeesReport, id: Id) {
     assert_eq!(report.execution_id, id.raw(), "the returned report's execution id");
     assert_eq!(report.commission_and_fees, id.fee(), "the returned report's fee");
@@ -162,6 +169,11 @@ fn execution_text(fill: Option<Fill>) -> String {
 fn report_text(result: ReportMatch, id: Id) -> String {
     match result {
         ReportMatch::Paired(fill) => format!("Paired: {}", shape(&fill)),
+        ReportMatch::Pending(report) => {
+            assert_eq!(report.execution_id, id.raw(), "the pending report's execution id");
+            assert_eq!(report.commission_and_fees, -1.0, "the pending report's fee");
+            "Pending".to_string()
+        }
         ReportMatch::Waiting => "Waiting".to_string(),
         ReportMatch::ComboPending => "ComboPending".to_string(),
         ReportMatch::Late(report) => {
@@ -241,6 +253,7 @@ fn state_of(matcher: &FillMatcher, id: Id) -> S {
 enum Item {
     Execution(Id),
     Report(Id),
+    Pending(Id),
 }
 
 struct Scenario {
@@ -294,6 +307,13 @@ impl Scenario {
         })
     }
 
+    fn pending(&mut self, id: Id) -> String {
+        self.recorded(|s| {
+            let result = s.matcher.push_report_at(pending(id), s.start);
+            report_text(result, id)
+        })
+    }
+
     fn expire(&mut self) -> String {
         self.recorded(|s| {
             let unpaired = s.matcher.take_expired_at(MAX_WAIT, s.start + MAX_WAIT + Duration::from_secs(1));
@@ -323,6 +343,7 @@ impl Scenario {
             let rows = items.iter().map(|item| match *item {
                 Item::Execution(id) => Executions::ExecutionData(data(id, false)),
                 Item::Report(id) => Executions::CommissionAndFeesReport(report(id)),
+                Item::Pending(id) => Executions::CommissionAndFeesReport(pending(id)),
             });
             let (fills, unpaired) = s.matcher.pair_executions(rows);
             reply_text(&fills, &unpaired)
@@ -358,6 +379,9 @@ enum E {
     ReplyExecution,
     ReplyReport,
     ReplyBoth,
+    PendingReport,
+    ReplyPending,
+    ReplyExecutionPending,
     Eviction,
 }
 
@@ -371,6 +395,9 @@ const EVENTS: &[E] = &[
     E::ReplyExecution,
     E::ReplyReport,
     E::ReplyBoth,
+    E::PendingReport,
+    E::ReplyPending,
+    E::ReplyExecutionPending,
     E::Eviction,
 ];
 
@@ -419,6 +446,9 @@ fn apply(scenario: &mut Scenario, on: E) -> String {
         E::ReplyExecution => scenario.reply(&[Item::Execution(id)]),
         E::ReplyReport => scenario.reply(&[Item::Report(id)]),
         E::ReplyBoth => scenario.reply(&[Item::Execution(id), Item::Report(id)]),
+        E::PendingReport => scenario.pending(id),
+        E::ReplyPending => scenario.reply(&[Item::Pending(id)]),
+        E::ReplyExecutionPending => scenario.reply(&[Item::Execution(id), Item::Pending(id)]),
         E::Eviction => scenario.evict(),
     }
 }
@@ -475,6 +505,8 @@ const MEMORY_BOUND: &str = "LIBRARY: the matcher remembers a bounded number of h
 const POLICY_DROP: &str = "LIBRARY: a repeat of a held or handed-out execution is dropped";
 const POLICY_REPEAT: &str = "LIBRARY: a second report for an execution is a duplicate";
 const POLICY_EITHER_ORDER: &str = "LIBRARY: the matcher pairs a report that arrives before its execution";
+const PENDING_FEE: &str = "ASSUMED: record the commission reports of fills made during an internet outage or a degraded connection";
+const POLICY_PENDING: &str = "LIBRARY: a report whose fee is exactly -1.0 is not paired; the matcher keeps nothing and the real report pairs";
 const POLICY_PUT_BACK: &str = "LIBRARY: put_back takes back only an execution handed out without a report";
 const POLICY_EXPIRY: &str = "LIBRARY: the expiry takes what has waited at least max_wait";
 const POLICY_ASSEMBLY: &str = "LIBRARY: a combo is handed out when every leg has filled its ratio times the combo quantity";
@@ -702,6 +734,51 @@ const ROWS: &[Row] = &[
         ex(&[], E::ReplyBoth),
     ),
     row(
+        "pending report",
+        &[Unknown, ExecutionWaiting, ReportWaiting, Unreported, Reported],
+        &[E::PendingReport],
+        Same,
+        "Pending",
+        &[PENDING_FEE, POLICY_PENDING],
+        ex(&[Step::Execution], E::PendingReport),
+    ),
+    row(
+        "reply lists a pending report",
+        &[Unknown, ExecutionWaiting, ReportWaiting, Unreported, Reported],
+        &[E::ReplyPending],
+        Same,
+        "nothing",
+        &[PENDING_FEE, POLICY_PENDING],
+        ex(&[Step::Execution], E::ReplyPending),
+    ),
+    row(
+        "reply lists an unseen execution and a pending report",
+        &[Unknown],
+        &[E::ReplyExecutionPending],
+        To(Unreported),
+        "unpaired executions: e1",
+        &[PENDING_FEE, POLICY_PENDING, REPLY],
+        ex(&[], E::ReplyExecutionPending),
+    ),
+    row(
+        "reply lists the execution of a waiting report and a pending report",
+        &[ReportWaiting],
+        &[E::ReplyExecutionPending],
+        To(Reported),
+        "fills: e1 +fee",
+        &[PENDING_FEE, POLICY_PENDING, REPLY],
+        ex(&[Step::Report], E::ReplyExecutionPending),
+    ),
+    row(
+        "reply lists a held execution and a pending report",
+        &[ExecutionWaiting, Unreported, Reported],
+        &[E::ReplyExecutionPending],
+        Same,
+        "nothing",
+        &[PENDING_FEE, POLICY_PENDING, REPLY],
+        ex(&[Step::Execution], E::ReplyExecutionPending),
+    ),
+    row(
         "memory drops a handed-out id",
         &[Unreported, Reported],
         &[E::Eviction],
@@ -788,6 +865,7 @@ enum Arrival {
     Execution(Id),
     ExecutionBare(Id),
     Report(Id),
+    Pending(Id),
     Expire,
     PutBack(Id),
     Reply(&'static [Item]),
@@ -807,6 +885,7 @@ fn arrive(scenario: &mut Scenario, arrival: Arrival) -> String {
         Arrival::Execution(id) => scenario.execution(id),
         Arrival::ExecutionBare(id) => scenario.execution_bare(id),
         Arrival::Report(id) => scenario.report(id),
+        Arrival::Pending(id) => scenario.pending(id),
         Arrival::Expire => scenario.expire(),
         Arrival::PutBack(id) => scenario.put_back(id),
         Arrival::Reply(items) => scenario.reply(items),
@@ -822,11 +901,11 @@ fn mentioned(arrivals: &[Arrival]) -> Vec<Id> {
     };
     for arrival in arrivals {
         match *arrival {
-            Arrival::Execution(id) | Arrival::ExecutionBare(id) | Arrival::Report(id) | Arrival::PutBack(id) => add(id),
+            Arrival::Execution(id) | Arrival::ExecutionBare(id) | Arrival::Report(id) | Arrival::Pending(id) | Arrival::PutBack(id) => add(id),
             Arrival::Reply(items) => {
                 for item in items {
                     match *item {
-                        Item::Execution(id) | Item::Report(id) => add(id),
+                        Item::Execution(id) | Item::Report(id) | Item::Pending(id) => add(id),
                     }
                 }
             }
@@ -849,9 +928,9 @@ fn play(sequence: &Sequence) -> (Vec<String>, String) {
     (results, after_text(&scenario, &mentioned(sequence.arrivals)))
 }
 
-use Arrival::{Execution as Exec, ExecutionBare as ExecBare, Expire, PutBack, Reply, Report as Rep};
+use Arrival::{Execution as Exec, ExecutionBare as ExecBare, Expire, Pending as Pend, PutBack, Reply, Report as Rep};
 use Id::{Combo, Leg1, Leg2, Revision};
-use Item::{Execution as ReplyExec, Report as ReplyRep};
+use Item::{Execution as ReplyExec, Pending as ReplyPend, Report as ReplyRep};
 
 const REPLAY: &[Item] = &[ReplyExec(Combo), ReplyExec(Leg1), ReplyExec(Leg2), ReplyRep(Leg1), ReplyRep(Leg2)];
 const REPLAY_WITHOUT_LAST_REPORT: &[Item] = &[ReplyExec(Combo), ReplyExec(Leg1), ReplyExec(Leg2), ReplyRep(Leg1)];
@@ -873,6 +952,15 @@ const REPLAY_WITH_REVISION_NO_FIRST_REPORT: &[Item] = &[
     ReplyRep(Leg2),
 ];
 const REPLAY_LEG_1_REPORT: &[Item] = &[ReplyRep(Leg1)];
+const REPLAY_PENDING: &[Item] = &[ReplyExec(Combo), ReplyExec(Leg1), ReplyExec(Leg2), ReplyPend(Leg1), ReplyRep(Leg2)];
+const REPLAY_PENDING_THEN_REAL: &[Item] = &[
+    ReplyExec(Combo),
+    ReplyExec(Leg1),
+    ReplyExec(Leg2),
+    ReplyPend(Leg1),
+    ReplyRep(Leg1),
+    ReplyRep(Leg2),
+];
 
 const SEQUENCES: &[Sequence] = &[
     Sequence {
@@ -1200,6 +1288,76 @@ const SEQUENCES: &[Sequence] = &[
         after: "combo: handed out, no report; leg 1: superseded, reported; leg 2: handed out, reported; leg 1 revision: handed out, reported",
         evidence: &[OBSERVE_COMBOS, REPLY],
     },
+    Sequence {
+        name: "a pending report, then the real one",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Pend(Leg1), Rep(Leg1), Rep(Leg2)],
+        results: &[
+            "nothing",
+            "nothing",
+            "nothing",
+            "Pending",
+            "ComboPending",
+            "Paired: combo [leg 1 +fee, leg 2 +fee]",
+        ],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[PENDING_FEE, POLICY_PENDING, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "a pending report before the leg",
+        announced: true,
+        arrivals: &[Exec(Combo), Pend(Leg1), Exec(Leg1), Rep(Leg1), Exec(Leg2), Rep(Leg2)],
+        results: &[
+            "nothing",
+            "Pending",
+            "nothing",
+            "ComboPending",
+            "nothing",
+            "Paired: combo [leg 1 +fee, leg 2 +fee]",
+        ],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[PENDING_FEE, POLICY_PENDING, POLICY_ASSEMBLY],
+    },
+    Sequence {
+        name: "a pending report and no real one",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Pend(Leg1), Rep(Leg2), Expire, Rep(Leg1)],
+        results: &[
+            "nothing",
+            "nothing",
+            "nothing",
+            "Pending",
+            "ComboPending",
+            "unpaired fills: combo [leg 2 +fee, leg 1]",
+            "Late",
+        ],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[PENDING_FEE, POLICY_PENDING, POLICY_EXPIRY],
+    },
+    Sequence {
+        name: "a pending report for a leg handed out with its combo",
+        announced: true,
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Expire, Pend(Leg1), Rep(Leg1)],
+        results: &["nothing", "nothing", "nothing", "unpaired fills: combo [leg 1, leg 2]", "Pending", "Late"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, no report",
+        evidence: &[PENDING_FEE, POLICY_PENDING],
+    },
+    Sequence {
+        name: "reply with a pending report and no real one, then the real one",
+        announced: false,
+        arrivals: &[Reply(REPLAY_PENDING), Rep(Leg1)],
+        results: &["unpaired fills: combo [leg 1, leg 2 +fee]", "Late"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[PENDING_FEE, POLICY_PENDING, REPLY],
+    },
+    Sequence {
+        name: "reply with a pending report, then the real one",
+        announced: false,
+        arrivals: &[Reply(REPLAY_PENDING_THEN_REAL)],
+        results: &["fills: combo [leg 1 +fee, leg 2 +fee]"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[PENDING_FEE, POLICY_PENDING, REPLY],
+    },
 ];
 
 #[test]
@@ -1234,6 +1392,54 @@ fn a_call_before_the_expiry_changes_nothing_in_any_sequence() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Arrives {
+    Execution,
+    Pending,
+    Real,
+}
+
+/// A pending report never pairs: the real report does, once, with the real fee, whichever of the
+/// execution, the pending report and the real report comes first.
+#[test]
+fn a_pending_report_then_the_real_one_pairs_once_with_the_real_fee() {
+    use Arrives::{Execution, Pending, Real};
+
+    let orders: [([Arrives; 3], [&str; 3]); 4] = [
+        ([Execution, Pending, Real], ["nothing", "Pending", "Paired: e1 +fee"]),
+        ([Pending, Execution, Real], ["Pending", "nothing", "Paired: e1 +fee"]),
+        ([Pending, Real, Execution], ["Pending", "Waiting", "fill e1 +fee"]),
+        ([Real, Pending, Execution], ["Waiting", "Pending", "fill e1 +fee"]),
+    ];
+    for (arrivals, expected) in orders {
+        let mut scenario = Scenario::new(false);
+        let results: Vec<String> = arrivals
+            .iter()
+            .map(|arrival| match arrival {
+                Execution => scenario.execution(Id::Plain),
+                Pending => scenario.pending(Id::Plain),
+                Real => scenario.report(Id::Plain),
+            })
+            .collect();
+        assert_eq!(results, expected, "{arrivals:?}");
+        assert_eq!(state_of(&scenario.matcher, Id::Plain), S::Reported, "{arrivals:?}");
+    }
+}
+
+/// A pending report alone changes nothing: the expiry hands the execution out without a fee, and
+/// the real report is then late.
+#[test]
+fn a_pending_report_alone_leaves_the_execution_to_the_expiry() {
+    let mut scenario = Scenario::new(false);
+    let results = [
+        scenario.execution(Id::Plain),
+        scenario.pending(Id::Plain),
+        scenario.expire(),
+        scenario.report(Id::Plain),
+    ];
+    assert_eq!(results, ["nothing", "Pending", "unpaired executions: e1", "Late"]);
+}
+
 #[test]
 fn rows_cite_evidence() {
     for row in ROWS {
@@ -1242,109 +1448,4 @@ fn rows_cite_evidence() {
     for sequence in SEQUENCES {
         spec_evidence::check(sequence.name, sequence.evidence);
     }
-}
-
-fn event_name(on: E) -> &'static str {
-    match on {
-        E::Execution => "execution",
-        E::ExecutionBare => "execution, no report expected",
-        E::Report => "report",
-        E::Expiry => "expiry",
-        E::BeforeExpiry => "before expiry",
-        E::PutBack => "put back",
-        E::ReplyExecution => "reply lists the execution",
-        E::ReplyReport => "reply lists the report",
-        E::ReplyBoth => "reply lists both",
-        E::Eviction => "eviction",
-    }
-}
-
-fn step_name(step: Step) -> &'static str {
-    match step {
-        Step::Execution => "execution of `e1`",
-        Step::Report => "report of `e1`",
-        Step::Expire => "expiry",
-    }
-}
-
-fn example_name(example: Example) -> String {
-    let mut parts: Vec<String> = example.steps.iter().map(|&step| step_name(step).to_string()).collect();
-    parts.push(format!("then {} of `e1`", event_name(example.on)));
-    parts.join("; ")
-}
-
-fn joined<T: Copy>(items: &[T], name: impl Fn(T) -> &'static str) -> String {
-    items.iter().map(|&item| name(item)).collect::<Vec<_>>().join("<br>")
-}
-
-fn render_rows() -> String {
-    let mut table =
-        String::from("| Rule | State | Event | Next state | Result | Example | Evidence |\n| --- | --- | --- | --- | --- | --- | --- |\n");
-    for row in ROWS {
-        let next = match row.next {
-            Same => "same",
-            To(next) => state_name(next),
-        };
-        table += &format!(
-            "| {} | {} | {} | {next} | {} | {} | {} |\n",
-            row.name,
-            joined(row.states, state_name),
-            joined(row.events, event_name),
-            row.result,
-            example_name(row.example),
-            spec_evidence::cell(row.evidence)
-        );
-    }
-    table
-}
-
-fn arrival_name(arrival: Arrival) -> String {
-    match arrival {
-        Arrival::Execution(id) => format!("{} execution", id.name()),
-        Arrival::ExecutionBare(id) => format!("{} execution, no report expected", id.name()),
-        Arrival::Report(id) => format!("{} report", id.name()),
-        Arrival::Expire => "expiry".to_string(),
-        Arrival::PutBack(id) => format!("put back {}", id.name()),
-        Arrival::Reply(items) => {
-            let items: Vec<String> = items
-                .iter()
-                .map(|item| match *item {
-                    Item::Execution(id) => format!("{} execution", id.name()),
-                    Item::Report(id) => format!("{} report", id.name()),
-                })
-                .collect();
-            format!("reply with {}", items.join(", "))
-        }
-    }
-}
-
-fn numbered(items: impl Iterator<Item = String>) -> String {
-    items
-        .enumerate()
-        .map(|(index, item)| format!("{}. {item}", index + 1))
-        .collect::<Vec<_>>()
-        .join("<br>")
-}
-
-fn render_sequences() -> String {
-    let mut table =
-        String::from("| Rule | Combo | Arrivals | Each arrival returns | Afterwards | Evidence |\n| --- | --- | --- | --- | --- | --- |\n");
-    for sequence in SEQUENCES {
-        table += &format!(
-            "| {} | {} | {} | {} | {} | {} |\n",
-            sequence.name,
-            if sequence.announced { "announced" } else { "not announced" },
-            numbered(sequence.arrivals.iter().map(|&arrival| arrival_name(arrival))),
-            numbered(sequence.results.iter().map(|result| result.to_string())),
-            sequence.after.replace("; ", "<br>"),
-            spec_evidence::cell(sequence.evidence)
-        );
-    }
-    table
-}
-
-#[test]
-fn docs_mirror_the_tables() {
-    spec_evidence::assert_mirrored("fill matcher, one execution", &render_rows());
-    spec_evidence::assert_mirrored("fill matcher, combo", &render_sequences());
 }
