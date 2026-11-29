@@ -107,6 +107,10 @@ impl OrderKey {
                 _ => {}
             }
         }
+        // Not `order_meaning`: it answers `Unsettled` for an open row with no last status, and
+        // for `PendingSubmit`, `ApiPending` and `PendingCancel` with no request pending. An open
+        // `Inactive` row is not working here; a locate hold would be (`order_meaning`, unrecorded):
+        // see `OrderStatusKind::is_terminal` for the probe.
         last.filter(|kind| !kind.is_terminal()).map(|_| OrderLookup::Working { order, status })
     }
 
@@ -217,6 +221,8 @@ impl<'a> OrderEvidence<'a> {
             OrderRows::Unavailable => None,
         };
         match (open, completed) {
+            // An open `Inactive` row is neither working nor finished: `Incomplete`, as
+            // `order_meaning` says `Inactive`. A locate hold would be working (unrecorded).
             (Some(row), _) if row.order_state.status.is_active() => Working(row),
             (_, Some(row)) if row.order_state.status.is_terminal() => Finished(row),
             (None, None) if matches!(self.completed, OrderRows::Complete(_)) => Absent,
