@@ -43,6 +43,7 @@ pub mod conditions;
 mod delta_neutral;
 mod exercise_options_builder;
 mod fills;
+mod meaning;
 mod order_type;
 
 /// Convenience re-export for low-level order builder helpers.
@@ -56,6 +57,7 @@ pub use builder::types::{AttachedOrderIds, BracketOrderIds};
 pub use delta_neutral::{DeltaNeutralHedge, HedgeShortSale};
 pub use exercise_options_builder::ExerciseOptionsBuilder;
 pub use fills::{Fill, FillMatcher, ReportMatch, Unpaired};
+pub use meaning::{order_meaning, Hold, OrderContext, OrderFrame, OrderMeaning, OrderRequest};
 pub use order_type::OrderType;
 
 // Re-export condition types and builders
@@ -966,6 +968,11 @@ impl OrderStatusKind {
     /// Order has reached a final state: `Filled`, `Cancelled`, `ApiCancelled`,
     /// `Inactive`.
     pub fn is_terminal(&self) -> bool {
+        // `Inactive` is final because every recorded `Inactive` order was rejected: a 201 came
+        // with it and the order left the open-orders list within 50 ms. `order_meaning` answers
+        // `OrderMeaning::Inactive` for it, and `Working` for a locate hold, which was never
+        // recorded. The probe "A 404 and a locate hold on the short sale of a hard-to-borrow
+        // stock" in `docs/block-issues.md` decides whether this changes.
         matches!(self, Self::Filled | Self::Cancelled | Self::ApiCancelled | Self::Inactive)
     }
 }
@@ -1918,6 +1925,9 @@ impl OrderStatus {
         if self.status == OrderStatusKind::Filled || (self.remaining == 0.0 && self.filled > 0.0) {
             Some(OrderOutcome::Filled(self.clone()))
         } else if self.status.is_terminal() {
+            // Not `order_meaning`: it needs the caller's context and answers `Unsettled` outside
+            // the contexts a recording shows, and a fill with nothing remaining under another
+            // status is unrecorded. See `is_terminal` for the locate probe.
             Some(OrderOutcome::Ended(self.clone()))
         } else {
             None
