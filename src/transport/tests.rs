@@ -9,8 +9,8 @@ fn account_updates_slot_follows_the_account_data_count() {
     let mut counts = SharedCounts::default();
     assert!(counts.check_account_updates(Some(&account("DU1"))).is_ok(), "empty slot refused");
 
-    let first = counts.subscribe(OutgoingMessages::RequestAccountData, Some(&account("DU1")));
-    let second = counts.subscribe(OutgoingMessages::RequestAccountData, Some(&account("DU1")));
+    let first = counts.subscribe(OutgoingMessages::RequestAccountData, Some(&account("DU1")), None);
+    let second = counts.subscribe(OutgoingMessages::RequestAccountData, Some(&account("DU1")), None);
     assert!(counts.check_account_updates(Some(&account("DU1"))).is_ok(), "same account refused");
     assert!(matches!(
         counts.check_account_updates(Some(&account("DU2"))),
@@ -18,7 +18,7 @@ fn account_updates_slot_follows_the_account_data_count() {
     ));
 
     // Another type's last subscription ending leaves the slot alone.
-    let positions = counts.subscribe(OutgoingMessages::RequestPositions, None);
+    let positions = counts.subscribe(OutgoingMessages::RequestPositions, None, None);
     assert!(counts.unsubscribe(positions));
     assert_eq!(counts.account_updates(), Some(&account("DU1")));
 
@@ -32,11 +32,11 @@ fn account_updates_slot_follows_the_account_data_count() {
 #[test]
 fn reset_frees_the_account_updates_slot() {
     let mut counts = SharedCounts::default();
-    let stale = counts.subscribe(OutgoingMessages::RequestAccountData, Some(&account("DU1")));
+    let stale = counts.subscribe(OutgoingMessages::RequestAccountData, Some(&account("DU1")), None);
     counts.reset();
     assert_eq!(counts.account_updates(), None);
 
-    counts.subscribe(OutgoingMessages::RequestAccountData, Some(&account("DU2")));
+    counts.subscribe(OutgoingMessages::RequestAccountData, Some(&account("DU2")), None);
     assert!(!counts.unsubscribe(stale), "stale ticket released the new session");
     assert_eq!(counts.account_updates(), Some(&account("DU2")));
 }
@@ -158,5 +158,100 @@ fn admit_closes_on_any_of_several_end_markers() {
         // At the cap, an end marker still gets through.
         assert_eq!(state.admit(&response(end), 1), Admit::Deliver);
         assert!(state.closed(), "{end:?} is terminal");
+    }
+}
+
+/// Requests sharing an end marker share one count, an end marker with
+/// nothing outstanding (the `OpenOrderEnd` TWS sends at connect) is ignored,
+/// a skip passes over every frame up to and including its last end marker,
+/// and a refusal retires one reply per request still waiting, at least one.
+#[test]
+fn unanswered_replies_count_by_end_marker() {
+    use crate::messages::IncomingMessages as M;
+    let mut unanswered = UnansweredReplies::default();
+
+    unanswered.answered(M::OpenOrderEnd);
+    assert!(!unanswered.add(OutgoingMessages::RequestOpenOrders).skips(M::OpenOrder));
+    assert!(
+        !unanswered.add(OutgoingMessages::RequestCurrentTime).skips(M::CurrentTime),
+        "one-shots never skip"
+    );
+
+    let mut all = unanswered.add(OutgoingMessages::RequestAllOpenOrders);
+    let mut completed = unanswered.add(OutgoingMessages::RequestCompletedOrders);
+    assert_eq!(unanswered.pending(M::OpenOrderEnd), 2);
+    assert!(!completed.skips(M::CompletedOrder), "another end marker's requests counted");
+
+    for frame in [M::OpenOrder, M::OrderStatus, M::OpenOrderEnd] {
+        assert!(all.skips(frame), "{frame:?} of the earlier reply delivered");
+    }
+    assert!(!all.skips(M::OpenOrder), "own reply skipped");
+
+    unanswered.answered(M::OpenOrderEnd);
+    unanswered.answered(M::OpenOrderEnd);
+    unanswered.answered(M::OpenOrderEnd);
+    assert_eq!(unanswered.pending(M::OpenOrderEnd), 0);
+
+    unanswered.add(OutgoingMessages::RequestPositions);
+    unanswered.withdraw(OutgoingMessages::RequestPositions);
+    assert_eq!(unanswered.pending(M::PositionEnd), 0, "a withdrawn request still counted");
+
+    unanswered.add(OutgoingMessages::RequestPositions);
+    unanswered.add(OutgoingMessages::RequestPositions);
+    unanswered.refused(OutgoingMessages::RequestPositions);
+    assert_eq!(unanswered.pending(M::PositionEnd), 0, "a refusal kept the reply of a request it ended");
+
+    let abandoned = unanswered.add(OutgoingMessages::RequestPositions);
+    unanswered.add(OutgoingMessages::RequestPositions);
+    unanswered.abandon(SharedTicket {
+        message_type: OutgoingMessages::RequestPositions,
+        generation: 0,
+        reply: abandoned.reply,
+    });
+    unanswered.refused(OutgoingMessages::RequestPositions);
+    assert_eq!(unanswered.pending(M::PositionEnd), 1, "a refusal retires one reply per waiting request");
+    unanswered.refused(OutgoingMessages::RequestPositions);
+    assert_eq!(unanswered.pending(M::PositionEnd), 0, "a refusal with no waiting request kept a count");
+    unanswered.refused(OutgoingMessages::RequestPositions);
+    assert_eq!(unanswered.pending(M::PositionEnd), 0);
+    unanswered.add(OutgoingMessages::RequestAccountData);
+    assert_eq!(unanswered.pending(M::AccountDownloadEnd), 1, "account updates are counted");
+
+    unanswered.add(OutgoingMessages::RequestOpenOrders);
+    unanswered.clear();
+    assert_eq!(unanswered.pending(M::OpenOrderEnd), 0, "clear kept a count");
+}
+
+pub(super) fn account_update_dump(value: &str) -> [Vec<u8>; 2] {
+    use crate::common::test_utils::helpers::binary_proto;
+    use crate::messages::IncomingMessages as M;
+
+    [
+        binary_proto(
+            M::AccountValue as i32,
+            &crate::proto::AccountValue {
+                key: Some("NetLiquidation".to_string()),
+                value: Some(value.to_string()),
+                currency: Some("USD".to_string()),
+                account_name: Some("DU1".to_string()),
+            },
+        ),
+        binary_proto(
+            M::AccountDownloadEnd as i32,
+            &crate::proto::AccountDataEnd {
+                account_name: Some("DU1".to_string()),
+            },
+        ),
+    ]
+}
+
+pub(super) fn account_update_value(item: crate::subscriptions::SubscriptionItem<crate::accounts::AccountUpdate>) -> Option<String> {
+    use crate::accounts::AccountUpdate;
+    use crate::subscriptions::SubscriptionItem;
+
+    match item {
+        SubscriptionItem::Data(AccountUpdate::AccountValue(value)) => Some(value.value),
+        SubscriptionItem::Data(AccountUpdate::End) => None,
+        other => panic!("unexpected account update {other:?}"),
     }
 }

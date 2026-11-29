@@ -69,14 +69,21 @@ impl Client {
     /// Subscribes to [PositionUpdate]s for all accessible accounts.
     /// All positions sent initially, and then only updates as positions change.
     ///
+    /// Overlapping requests each read their own reply: a request passes over the replies still
+    /// outstanding when it is sent. A reply stops being outstanding at its `PositionEnd`, at a
+    /// request-less 2151 (below), which retires one reply for each subscription it ends and at least
+    /// one, or when the client reconnects; never when a subscription is dropped or cancelled, since that does not stop
+    /// TWS's reply: a `cancelPositions` written right after the request still drew every position
+    /// and the `PositionEnd`. So a request made after a dropped one waits for the dropped
+    /// request's reply before reading its own.
+    ///
     /// # Errors
     ///
     /// The subscription ends with `Err(Error::Notice)` of code
     /// [`POSITIONS_UNAVAILABLE_CODE`](crate::POSITIONS_UNAVAILABLE_CODE) (2151, "Positions info is
     /// not available yet.") if TWS answers that before the first `PositionEnd`. TWS sends it during
-    /// an internet outage (after a 1100) and then nothing more for the request. A new request
-    /// sent after the 1102 is expected to be answered; that is unverified on a client whose
-    /// earlier request got 2151. A subscription that already has its `PositionEnd` yields the 2151 as a
+    /// an internet outage (after a 1100) and then nothing more for the request. A request sent
+    /// after the 1102 was answered in full, also on a client whose earlier requests got 2151. A subscription that already has its `PositionEnd` yields the 2151 as a
     /// notice and stays open. To bound the wait for `PositionEnd` itself, read with
     /// [`timeout_iter_data`](crate::subscriptions::sync::Subscription::timeout_iter_data).
     ///
@@ -333,11 +340,24 @@ impl Client {
     /// subscription to the first has been cancelled or dropped. To stream several
     /// accounts at once, use [`account_updates_multi`](Client::account_updates_multi).
     ///
+    /// TWS answers a repeated subscribe for the same account with nothing, so a
+    /// second subscription is sent as an unsubscribe then a subscribe, which
+    /// TWS answers with the full initial values and [`AccountUpdate::End`]
+    /// again. Every live subscription of the account receives that dump: an
+    /// earlier caller reads the current values and `End` a second time, and
+    /// the notice stream gets TWS's 2100 "API client has been unsubscribed
+    /// from account data". A subscription made while an earlier dump is still
+    /// arriving skips that dump and reads its own whole one.
+    ///
     /// # Arguments
     /// * `account` - The account id (i.e. U1234567) for which the information is requested.
     ///
     /// # Errors
     /// [`Error::AccountUpdatesInUse`] while another account's updates are live.
+    /// [`Error::AlreadySubscribed`] if the last subscriber is gone and the client
+    /// is still waiting for an earlier dump's [`AccountUpdate::End`]. The client
+    /// sends no request. Retry after the outstanding ends arrive or after a
+    /// transport reconnect if TWS never sends them.
     ///
     /// # Examples
     ///
@@ -362,7 +382,8 @@ impl Client {
     pub fn account_updates(&self, account: impl Into<AccountId>) -> Result<Subscription<AccountUpdate>, Error> {
         let account = &account.into();
         let request = encoders::encode_request_account_updates(true, account)?;
-        let subscription = self.message_bus.send_account_updates_request(account, &request)?;
+        let unsubscribe = encoders::encode_request_account_updates(false, account)?;
+        let subscription = self.message_bus.send_account_updates_request(account, &request, &unsubscribe)?;
         Ok(Subscription::new(Arc::clone(&self.message_bus), subscription, self.decoder_context()))
     }
 
