@@ -283,3 +283,14 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
   record every status after each refusal. Seven variants off-hours showed no `Inactive`
   ([Refused modifies leave the order working](wire-facts/orders.md#refused-modifies-leave-the-order-working)).
 - **When:** needs a trading day and a fill.
+
+### A status after ApiPending for an order created at the restore of an outage
+
+- **Rows:** order frames: a `PreSubmitted` or `Submitted` status after `ApiPending`, with nothing
+  pending, is working.
+- **Run on paper TWS:** place an order after the loss of TWS's link to IB, with
+  `IBAPI_RAW_CAPTURE_DIR` set, and keep every status for it through the restore. Record whether an
+  `ApiPending` status comes first, and which status follows it. On 2026-11-28 TWS created two such
+  orders at the restore and sent `PreSubmitted`; the log shows no `ApiPending` before it
+  ([Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104)).
+- **When:** needs an outage; a weekend is fine.

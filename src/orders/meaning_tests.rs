@@ -12,6 +12,7 @@ use super::*;
 use crate::common::state_machine::take_gaps;
 use crate::common::test_utils::helpers::test_notice;
 use crate::common::test_utils::spec_evidence;
+use crate::orders::{Order, OrderState};
 
 const NAMES_1104: &str = "orders.md#orders-tws-names-in-1104";
 const OUTAGE: &str = "orders.md#orders-during-an-internet-outage";
@@ -32,6 +33,13 @@ const EXERCISE_REPLIES: &str = "orders.md#exercise_options-replies";
 const CASH_QUANTITY: &str = "orders.md#cash-quantity";
 const OPTION_ACK: &str = "orders.md#option-orders-acknowledged-late";
 const WHY_HELD: &str = "orders.md#why_held-values";
+const OCA: &str = "orders.md#oca-groups";
+const BRACKET_CHILD: &str = "orders.md#bracket-child-quantity-follows-the-parent";
+const WEEKEND_CANCEL: &str = "orders.md#weekend-cancel-of-a-presubmitted-es-order-wedges-in-pendingcancel";
+const OPEN_EXCLUDES: &str = "orders.md#open_orders-excludes-finished-orders";
+const COMPLETED_TOTAL: &str = "orders.md#completed-order-totalquantity-is-the-unfilled-quantity";
+const COMPLETED_IDS: &str = "orders.md#completed-order-ids-can-be-0";
+const CRYPTO: &str = "orders.md#crypto-orders-on-paxos-time-in-force-and-cash-quantity";
 
 const ASSUMED_201_UNSETTLED: &str = "ASSUMED: A 201 for a working order with no request of the caller pending";
 const ASSUMED_201_FIRST: &str = "ASSUMED: A 201 that arrives before any status for the order";
@@ -40,6 +48,7 @@ const ASSUMED_10147_STATUS: &str =
 const ASSUMED_LOCATE: &str = "ASSUMED: A 404 and a locate hold on the short sale of a hard-to-borrow stock";
 const ASSUMED_135: &str = "ASSUMED: A 135 for an order id TWS does not know";
 const ASSUMED_2109: &str = "ASSUMED: A 2109 for an order that outside_rth does not suit";
+const ASSUMED_RESTORE: &str = "ASSUMED: A status after ApiPending for an order created at the restore of an outage";
 const ASSUMED_INACTIVE_MODIFY: &str = "ASSUMED: An Inactive status after a refused modify of a working order";
 
 const LIBRARY_NOT_RECORDED: &str = "LIBRARY: no recording shows this combination, so it settles nothing; read the order lists";
@@ -79,7 +88,8 @@ const ANY_LAST: &[Last] = &[
 const NO_STATUS: &[Last] = &[Last::None];
 const UNACKNOWLEDGED: &[Last] = &[Last::None, Last::ApiPending];
 const WORKING: &[Last] = &[Last::Working];
-const NO_STATUS_OR_WORKING: &[Last] = &[Last::None, Last::Working];
+const API_PENDING: &[Last] = &[Last::ApiPending];
+const PENDING_CANCEL: &[Last] = &[Last::PendingCancel];
 
 const ANY_PEND: &[Pend] = &[Pend::None, Pend::Place, Pend::Modify, Pend::Cancel];
 const NO_REQUEST: &[Pend] = &[Pend::None];
@@ -88,7 +98,7 @@ const MODIFY: &[Pend] = &[Pend::Modify];
 const CANCEL: &[Pend] = &[Pend::Cancel];
 const NONE_OR_PLACE: &[Pend] = &[Pend::None, Pend::Place];
 const NONE_OR_CANCEL: &[Pend] = &[Pend::None, Pend::Cancel];
-const NOT_CANCEL: &[Pend] = &[Pend::None, Pend::Place, Pend::Modify];
+const NONE_OR_MODIFY: &[Pend] = &[Pend::None, Pend::Modify];
 
 const KNOWN_STATES: [&str; 9] = [
     "ApiPending",
@@ -115,7 +125,7 @@ fn reason_empty(text: &str) -> bool {
 }
 
 fn reason_discarded(text: &str) -> bool {
-    reason(text).is_some_and(|reason| reason.contains("discarded"))
+    reason(text).is_some_and(|reason| reason.to_lowercase().contains("discarded"))
 }
 
 fn state_with_space(text: &str) -> Option<&str> {
@@ -235,11 +245,20 @@ fn rows() -> Vec<Row> {
     use Which::{Category, Codes, Listed};
     let mut rows = vec![
         row(
-            "pending creation",
+            "1104 before any status",
             Codes(&[1104]),
             Text::Any,
-            UNACKNOWLEDGED,
-            ANY_PEND,
+            NO_STATUS,
+            PLACE,
+            is(OrderMeaning::AwaitingCreation),
+            &[NAMES_1104],
+        ),
+        row(
+            "1104 after ApiPending",
+            Codes(&[1104]),
+            Text::Any,
+            API_PENDING,
+            NO_REQUEST,
             is(OrderMeaning::AwaitingCreation),
             &[NAMES_1104],
         ),
@@ -247,8 +266,8 @@ fn rows() -> Vec<Row> {
             "200 before creation",
             Codes(&[200]),
             Text::Any,
-            UNACKNOWLEDGED,
-            NONE_OR_PLACE,
+            NO_STATUS,
+            NO_REQUEST,
             is(rejected(false)),
             &[OUTAGE, NAMES_1104],
         ),
@@ -293,9 +312,9 @@ fn rows() -> Vec<Row> {
             Codes(&[201]),
             Text::Any,
             &[Last::Inactive],
-            NONE_OR_PLACE,
+            NO_REQUEST,
             is(rejected(true)),
-            &[REJECTED_201],
+            &[REJECTED_201, OCA],
         ),
         row(
             "201 or 321 on a change to a working order",
@@ -329,7 +348,7 @@ fn rows() -> Vec<Row> {
             Codes(&[201]),
             Text::Any,
             NO_STATUS,
-            NONE_OR_PLACE,
+            PLACE,
             is(rejected(true)),
             &[ASSUMED_201_FIRST],
         ),
@@ -372,9 +391,9 @@ fn rows() -> Vec<Row> {
         row(
             "202 with a discard",
             Codes(&[202]),
-            Text::When("the reason contains `discarded`", reason_discarded),
+            Text::When("the reason contains `discarded`, in any case", reason_discarded),
             &[Last::Cancelled],
-            NONE_OR_CANCEL,
+            NO_REQUEST,
             is(cancelled(true)),
             &[HELD, DISCARDS],
         ),
@@ -383,7 +402,7 @@ fn rows() -> Vec<Row> {
             Codes(&[202]),
             Text::When("the reason is empty", reason_empty),
             &[Last::Cancelled],
-            NONE_OR_CANCEL,
+            NO_REQUEST,
             is(cancelled(false)),
             &[CANCEL_REPLIES, CANCEL_IN_FLIGHT],
         ),
@@ -453,7 +472,7 @@ fn rows() -> Vec<Row> {
             Codes(&[161]),
             Text::Any,
             &[Last::Cancelled],
-            NONE_OR_CANCEL,
+            NO_REQUEST,
             is(cancelled(true)),
             &[HELD, DISCARDS],
         ),
@@ -485,7 +504,7 @@ fn rows() -> Vec<Row> {
             &[CASH_QUANTITY],
         ),
         row(
-            "10349",
+            "10349 on an exercise_options request",
             Codes(&[10349]),
             Text::Any,
             NO_STATUS,
@@ -828,13 +847,13 @@ fn a_row_with_no_recording_logs_a_spec_gap() {
 #[test]
 fn a_text_that_nearly_matches_a_predicate_is_unsettled() {
     use OrderRequest::{Cancel, Place};
-    let cancelled = OrderStatusKind::Cancelled;
+    let cancelled_status = OrderStatusKind::Cancelled;
     let submitted = OrderStatusKind::Submitted;
     let none = OrderStatusKind::ApiPending;
     for (code, text, last, pending, expected) in [
-        (202, TEXT_202_CAPITALISED, Some(&cancelled), Some(Cancel), OrderMeaning::Unsettled),
-        (202, TEXT_202_NO_REASON, Some(&cancelled), Some(Cancel), OrderMeaning::Unsettled),
-        (202, TEXT_202_OTHER, Some(&cancelled), Some(Cancel), OrderMeaning::Unsettled),
+        (202, TEXT_202_CAPITALISED, Some(&cancelled_status), None, cancelled(true)),
+        (202, TEXT_202_NO_REASON, Some(&cancelled_status), None, OrderMeaning::Unsettled),
+        (202, TEXT_202_OTHER, Some(&cancelled_status), None, OrderMeaning::Unsettled),
         (10148, TEXT_10148_NO_SPACE, Some(&submitted), Some(Cancel), OrderMeaning::Unsettled),
         (
             10148,
@@ -848,7 +867,7 @@ fn a_text_that_nearly_matches_a_predicate_is_unsettled() {
         (399, TEXT_399_CASH, None, Some(Place), OrderMeaning::Unsettled),
         (399, TEXT_399_INDENTED, None, Some(Place), OrderMeaning::Advisory),
         (404, TEXT_404, Some(&none), Some(Place), working(Some(Hold::Locate))),
-        (404, TEXT_404, Some(&cancelled), Some(Place), OrderMeaning::Unsettled),
+        (404, TEXT_404, Some(&cancelled_status), Some(Place), OrderMeaning::Unsettled),
     ] {
         assert_eq!(meaning_of(code, text, last, pending), Some(expected), "{code} {text:?}");
     }
@@ -911,15 +930,24 @@ fn examples() -> Vec<Example> {
     let unsettled = Some(OrderMeaning::Unsettled);
     vec![
         (
-            "pending creation",
+            "1104 before any status",
+            1104,
+            TEXT_1104,
+            true,
+            None,
+            Some(Place),
+            Some(OrderMeaning::AwaitingCreation),
+        ),
+        (
+            "1104 after ApiPending",
             1104,
             TEXT_1104,
             true,
             Some(ApiPending),
-            Some(Place),
+            None,
             Some(OrderMeaning::AwaitingCreation),
         ),
-        ("200 before creation", 200, TEXT_200, true, None, Some(Place), Some(rejected(false))),
+        ("200 before creation", 200, TEXT_200, true, None, None, Some(rejected(false))),
         ("refused at entry", 110, TEXT_110, true, None, Some(Place), Some(rejected(false))),
         (
             "duplicate id on a new order",
@@ -946,7 +974,7 @@ fn examples() -> Vec<Example> {
             TEXT_201_TOO_LARGE,
             true,
             Some(Inactive),
-            Some(Place),
+            None,
             Some(rejected(true)),
         ),
         (
@@ -1027,7 +1055,7 @@ fn examples() -> Vec<Example> {
             TEXT_202_DISCARDED,
             true,
             Some(Cancelled),
-            Some(Cancel),
+            None,
             Some(cancelled(true)),
         ),
         (
@@ -1036,7 +1064,7 @@ fn examples() -> Vec<Example> {
             TEXT_202_EMPTY,
             true,
             Some(Cancelled),
-            Some(Cancel),
+            None,
             Some(cancelled(false)),
         ),
         (
@@ -1093,15 +1121,7 @@ fn examples() -> Vec<Example> {
             Some(Cancel),
             Some(in_state(Some(OrderStatusKind::Unknown("Frozen".to_string())))),
         ),
-        (
-            "161 after Cancelled",
-            161,
-            TEXT_161,
-            true,
-            Some(Cancelled),
-            Some(Cancel),
-            Some(cancelled(true)),
-        ),
+        ("161 after Cancelled", 161, TEXT_161, true, Some(Cancelled), None, Some(cancelled(true))),
         (
             "10363 about a cancel (IB Gateway, text paraphrased)",
             10363,
@@ -1121,7 +1141,15 @@ fn examples() -> Vec<Example> {
             Some(OrderMeaning::Advisory),
         ),
         ("399 otherwise", 399, TEXT_399_CASH, true, None, Some(Place), unsettled.clone()),
-        ("10349", 10349, TEXT_10349, true, None, Some(Place), Some(OrderMeaning::Advisory)),
+        (
+            "10349 on an exercise_options request",
+            10349,
+            TEXT_10349,
+            true,
+            None,
+            Some(Place),
+            Some(OrderMeaning::Advisory),
+        ),
         ("2109", 2109, TEXT_2109, false, None, Some(Place), Some(OrderMeaning::Advisory)),
         ("404", 404, TEXT_404, false, None, Some(Place), Some(working(Some(Hold::Locate)))),
         ("135", 135, TEXT_135, false, None, Some(Cancel), unsettled.clone()),
@@ -1256,6 +1284,33 @@ fn docs_mirror_the_notice_table() {
     spec_evidence::assert_mirrored("order frames, notices", &table);
 }
 
+#[test]
+fn a_202_gets_the_discard_that_cancel_reply_reads() {
+    let cancelled = status(&OrderStatusKind::Cancelled);
+    let context = OrderContext {
+        last_status: Some(&cancelled),
+        pending: None,
+    };
+    for text in [TEXT_202_DISCARDED, TEXT_202_EMPTY, TEXT_202_CAPITALISED] {
+        let notice = test_notice(202, text);
+
+        let meaning = order_meaning(OrderFrame::Notice(&notice), &context);
+
+        assert_eq!(
+            meaning.map(|meaning| refused_or_cancelled(&meaning)),
+            Some(notice.cancel_reply()),
+            "{text:?}"
+        );
+    }
+}
+
+fn refused_or_cancelled(meaning: &OrderMeaning) -> Option<CancelReply> {
+    match meaning {
+        OrderMeaning::Cancelled { discarded } => Some(CancelReply::Cancelled { discarded: *discarded }),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     ApiPending,
@@ -1283,16 +1338,35 @@ const KINDS: [Kind; 10] = [
     Kind::Unknown,
 ];
 
-/// The classes of `why_held` the rows tell apart: empty, "trigger", "locate", or another text.
+/// The classes of `why_held` the rows tell apart: empty, "trigger", "locate", "child", or another
+/// text. TWS can send several reasons; a text must match a recorded value whole to count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Why {
     Empty,
     Trigger,
     Locate,
+    Child,
     Other,
 }
 
-const ANY_WHY: &[Why] = &[Why::Empty, Why::Trigger, Why::Locate, Why::Other];
+const ANY_WHY: &[Why] = &[Why::Empty, Why::Trigger, Why::Locate, Why::Child, Why::Other];
+const EMPTY: &[Why] = &[Why::Empty];
+
+/// Every `why_held` text the tests send, with its class: the recorded values, and near misses.
+const WHY_INPUTS: [(Why, &str); 8] = [
+    (Why::Empty, ""),
+    (Why::Trigger, "trigger"),
+    (Why::Locate, "locate"),
+    (Why::Child, "child"),
+    (Why::Other, "waiting"),
+    (Why::Other, "Trigger"),
+    (Why::Other, "trigger,locate"),
+    (Why::Other, " child"),
+];
+
+fn why_text(why: Why) -> &'static str {
+    WHY_INPUTS.iter().find(|(class, _)| *class == why).map(|(_, text)| *text).unwrap()
+}
 
 /// Whether anything filled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1302,6 +1376,7 @@ enum Fill {
 }
 
 const ANY_FILL: &[Fill] = &[Fill::Zero, Fill::Some];
+const ZERO: &[Fill] = &[Fill::Zero];
 
 struct StatusRow {
     name: &'static str,
@@ -1342,9 +1417,6 @@ const FALLBACK: &str = "another combination";
 fn status_rows() -> Vec<StatusRow> {
     use Kind::*;
     const UNACKNOWLEDGED_OR_WORKING: &[Last] = &[Last::None, Last::ApiPending, Last::Working];
-    const WORKING_OR_PENDING_CANCEL: &[Last] = &[Last::Working, Last::PendingCancel];
-    const EMPTY: &[Why] = &[Why::Empty];
-    const ZERO: &[Fill] = &[Fill::Zero];
     vec![
         status_row(
             "ApiPending",
@@ -1352,69 +1424,149 @@ fn status_rows() -> Vec<StatusRow> {
             EMPTY,
             ZERO,
             NO_STATUS,
-            NONE_OR_PLACE,
+            PLACE,
             OrderMeaning::AwaitingCreation,
             &[OUTAGE, NAMES_1104],
         ),
         status_row(
-            "PendingSubmit",
+            "PendingSubmit, first status",
+            &[PendingSubmit],
+            EMPTY,
+            ZERO,
+            NO_STATUS,
+            PLACE,
+            working(Some(Hold::Unacknowledged)),
+            &[OPTION_ACK],
+        ),
+        status_row(
+            "PendingSubmit after a change",
             &[PendingSubmit],
             EMPTY,
             ANY_FILL,
-            NO_STATUS_OR_WORKING,
-            NOT_CANCEL,
+            WORKING,
+            MODIFY,
             working(Some(Hold::Unacknowledged)),
-            &[OPTION_ACK, MODIFYING],
+            &[MODIFYING],
         ),
         status_row(
-            "PreSubmitted or Submitted",
+            "PreSubmitted or Submitted, first status",
             &[PreSubmitted, Submitted],
             EMPTY,
             ANY_FILL,
-            NO_STATUS_OR_WORKING,
-            NOT_CANCEL,
+            NO_STATUS,
+            NONE_OR_PLACE,
             working(None),
-            &[CANCEL_REPLIES, NON_US, WHY_HELD, MODIFYING],
+            &[CANCEL_REPLIES, NON_US, WHY_HELD, CASH_QUANTITY],
         ),
         status_row(
-            "PreSubmitted, trigger",
+            "PreSubmitted or Submitted after a status",
+            &[PreSubmitted, Submitted],
+            EMPTY,
+            ANY_FILL,
+            WORKING,
+            NONE_OR_MODIFY,
+            working(None),
+            &[NON_US, MODIFYING, REFUSED_MODIFIES, CASH_QUANTITY],
+        ),
+        status_row(
+            "PreSubmitted or Submitted after ApiPending",
+            &[PreSubmitted, Submitted],
+            EMPTY,
+            ZERO,
+            API_PENDING,
+            NO_REQUEST,
+            working(None),
+            &[NAMES_1104, ASSUMED_RESTORE],
+        ),
+        status_row(
+            "PreSubmitted, trigger, first status",
             &[PreSubmitted],
             &[Why::Trigger],
             ZERO,
-            NO_STATUS_OR_WORKING,
+            NO_STATUS,
             NONE_OR_PLACE,
             working(Some(Hold::Trigger)),
             &[WHY_HELD],
         ),
         status_row(
-            "PendingCancel",
+            "PreSubmitted, trigger, after a status",
+            &[PreSubmitted],
+            &[Why::Trigger],
+            ZERO,
+            WORKING,
+            NO_REQUEST,
+            working(Some(Hold::Trigger)),
+            &[WHY_HELD],
+        ),
+        status_row(
+            "PreSubmitted, child",
+            &[PreSubmitted],
+            &[Why::Child],
+            ZERO,
+            NO_STATUS,
+            PLACE,
+            working(Some(Hold::Child)),
+            &[BRACKET_CHILD],
+        ),
+        status_row(
+            "PendingCancel after a status",
             &[PendingCancel],
             EMPTY,
             ANY_FILL,
-            NO_STATUS_OR_WORKING,
-            CANCEL,
+            WORKING,
+            NONE_OR_CANCEL,
             OrderMeaning::CancelInFlight,
-            &[CANCEL_REPLIES, OPTION_ACK, CASH_QUANTITY],
+            &[CANCEL_REPLIES, OPTION_ACK, CASH_QUANTITY, OCA],
         ),
         status_row(
-            "Filled",
+            "PendingCancel, first status",
+            &[PendingCancel],
+            EMPTY,
+            ANY_FILL,
+            NO_STATUS,
+            CANCEL,
+            OrderMeaning::CancelInFlight,
+            &[CANCEL_REPLIES],
+        ),
+        status_row(
+            "Filled from working",
             &[Filled],
             EMPTY,
             &[Fill::Some],
-            WORKING_OR_PENDING_CANCEL,
-            ANY_PEND,
+            WORKING,
+            NONE_OR_MODIFY,
             OrderMeaning::Filled,
-            &[CASH_QUANTITY, CANCEL_REPLIES],
+            &[MODIFYING, COMPLETED_TOTAL, CASH_QUANTITY],
         ),
         status_row(
-            "Cancelled",
+            "Filled from PendingCancel",
+            &[Filled],
+            EMPTY,
+            &[Fill::Some],
+            PENDING_CANCEL,
+            NONE_OR_CANCEL,
+            OrderMeaning::Filled,
+            &[CANCEL_REPLIES, CASH_QUANTITY],
+        ),
+        status_row(
+            "Cancelled from working",
             &[Cancelled],
             EMPTY,
             ANY_FILL,
-            WORKING_OR_PENDING_CANCEL,
+            WORKING,
             CANCEL,
             cancelled(false),
-            &[CANCEL_REPLIES, OPTION_ACK, MODIFYING],
+            &[CANCEL_REPLIES, MODIFYING],
+        ),
+        status_row(
+            "Cancelled from PendingCancel",
+            &[Cancelled],
+            EMPTY,
+            ANY_FILL,
+            PENDING_CANCEL,
+            NONE_OR_CANCEL,
+            cancelled(false),
+            &[OPTION_ACK, OCA],
         ),
         status_row(
             "ApiCancelled",
@@ -1427,13 +1579,23 @@ fn status_rows() -> Vec<StatusRow> {
             &[OUTAGE, MODIFYING],
         ),
         status_row(
-            "Inactive, rejected",
+            "Inactive, first status",
             &[Inactive],
             EMPTY,
             ZERO,
-            NO_STATUS_OR_WORKING,
+            NO_STATUS,
             PLACE,
-            rejected(true),
+            OrderMeaning::Inactive,
+            &[REJECTED_201, OCA],
+        ),
+        status_row(
+            "Inactive after a status",
+            &[Inactive],
+            EMPTY,
+            ZERO,
+            WORKING,
+            NO_REQUEST,
+            OrderMeaning::Inactive,
             &[REJECTED_201],
         ),
         status_row(
@@ -1479,31 +1641,33 @@ fn status_rows() -> Vec<StatusRow> {
     ]
 }
 
-fn status_input(kind: Kind, why: Why, fill: Fill) -> OrderStatus {
+fn status_kind(kind: Kind) -> OrderStatusKind {
+    match kind {
+        Kind::ApiPending => OrderStatusKind::ApiPending,
+        Kind::PendingSubmit => OrderStatusKind::PendingSubmit,
+        Kind::PendingCancel => OrderStatusKind::PendingCancel,
+        Kind::PreSubmitted => OrderStatusKind::PreSubmitted,
+        Kind::Submitted => OrderStatusKind::Submitted,
+        Kind::ApiCancelled => OrderStatusKind::ApiCancelled,
+        Kind::Cancelled => OrderStatusKind::Cancelled,
+        Kind::Filled => OrderStatusKind::Filled,
+        Kind::Inactive => OrderStatusKind::Inactive,
+        Kind::Unknown => OrderStatusKind::Unknown("Frozen".to_string()),
+    }
+}
+
+fn fill_amount(fill: Fill) -> f64 {
+    match fill {
+        Fill::Zero => 0.0,
+        Fill::Some => 100.0,
+    }
+}
+
+fn status_input(kind: Kind, why: &str, fill: Fill) -> OrderStatus {
     OrderStatus {
-        status: match kind {
-            Kind::ApiPending => OrderStatusKind::ApiPending,
-            Kind::PendingSubmit => OrderStatusKind::PendingSubmit,
-            Kind::PendingCancel => OrderStatusKind::PendingCancel,
-            Kind::PreSubmitted => OrderStatusKind::PreSubmitted,
-            Kind::Submitted => OrderStatusKind::Submitted,
-            Kind::ApiCancelled => OrderStatusKind::ApiCancelled,
-            Kind::Cancelled => OrderStatusKind::Cancelled,
-            Kind::Filled => OrderStatusKind::Filled,
-            Kind::Inactive => OrderStatusKind::Inactive,
-            Kind::Unknown => OrderStatusKind::Unknown("Frozen".to_string()),
-        },
-        why_held: match why {
-            Why::Empty => "",
-            Why::Trigger => "trigger",
-            Why::Locate => "locate",
-            Why::Other => "waiting",
-        }
-        .to_string(),
-        filled: match fill {
-            Fill::Zero => 0.0,
-            Fill::Some => 100.0,
-        },
+        status: status_kind(kind),
+        why_held: why.to_string(),
+        filled: fill_amount(fill),
         remaining: 0.0,
         ..Default::default()
     }
@@ -1532,13 +1696,17 @@ fn covering_status(rows: &[StatusRow], kind: Kind, why: Why, fill: Fill, last: L
     }
 }
 
-fn status_meaning_of(status: &OrderStatus, last: Option<&OrderStatusKind>, pending: Option<OrderRequest>) -> Option<OrderMeaning> {
-    let last = last.map(self::status);
+fn frame_meaning(frame: OrderFrame<'_>, last: Option<&OrderStatusKind>, pending: Option<OrderRequest>) -> Option<OrderMeaning> {
+    let last = last.map(status);
     let context = OrderContext {
         last_status: last.as_ref(),
         pending,
     };
-    order_meaning(OrderFrame::Status(status), &context)
+    order_meaning(frame, &context)
+}
+
+fn status_meaning_of(status: &OrderStatus, last: Option<&OrderStatusKind>, pending: Option<OrderRequest>) -> Option<OrderMeaning> {
+    frame_meaning(OrderFrame::Status(status), last, pending)
 }
 
 #[test]
@@ -1546,16 +1714,16 @@ fn every_status_and_context_meets_exactly_one_row() {
     let rows = status_rows();
     let mut combinations = 0;
     for kind in KINDS {
-        for why in ANY_WHY {
+        for (why, why_text) in WHY_INPUTS {
             for fill in ANY_FILL {
                 for last in last_statuses() {
                     for pending in pending_requests() {
-                        let covering = covering_status(&rows, kind, *why, *fill, last_class(last.as_ref()), pend_class(pending));
+                        let covering = covering_status(&rows, kind, why, *fill, last_class(last.as_ref()), pend_class(pending));
                         let names: Vec<_> = covering.iter().map(|row| row.name).collect();
-                        let case = format!("{kind:?} {why:?} {fill:?}, last {last:?}, pending {pending:?}");
+                        let case = format!("{kind:?} {why_text:?} {fill:?}, last {last:?}, pending {pending:?}");
                         assert_eq!(covering.len(), 1, "{case}: rows {names:?}");
                         take_gaps();
-                        let meaning = status_meaning_of(&status_input(kind, *why, *fill), last.as_ref(), pending);
+                        let meaning = status_meaning_of(&status_input(kind, why_text, *fill), last.as_ref(), pending);
                         assert_eq!(meaning, Some(covering[0].meaning.clone()), "{case}: row {:?}", covering[0].name);
                         assert_eq!(take_gaps(), Vec::<String>::new(), "{case}");
                         combinations += 1;
@@ -1564,7 +1732,7 @@ fn every_status_and_context_meets_exactly_one_row() {
             }
         }
     }
-    assert_eq!(combinations, 10 * 4 * 2 * 11 * 4);
+    assert_eq!(combinations, 10 * WHY_INPUTS.len() * 2 * 11 * 4);
 }
 
 /// A hand-written case for each status row: the status, its `why_held`, `filled`, the last
@@ -1585,7 +1753,7 @@ fn status_examples() -> Vec<StatusExample> {
     vec![
         ("ApiPending", ApiPending, "", 0.0, None, Some(Place), OrderMeaning::AwaitingCreation),
         (
-            "PendingSubmit",
+            "PendingSubmit, first status",
             PendingSubmit,
             "",
             0.0,
@@ -1594,7 +1762,25 @@ fn status_examples() -> Vec<StatusExample> {
             working(Some(Hold::Unacknowledged)),
         ),
         (
-            "PreSubmitted or Submitted",
+            "PendingSubmit after a change",
+            PendingSubmit,
+            "",
+            100.0,
+            Some(Submitted),
+            Some(Modify),
+            working(Some(Hold::Unacknowledged)),
+        ),
+        (
+            "PreSubmitted or Submitted, first status",
+            PreSubmitted,
+            "",
+            0.0,
+            None,
+            None,
+            working(None),
+        ),
+        (
+            "PreSubmitted or Submitted after a status",
             Submitted,
             "",
             100.0,
@@ -1603,7 +1789,16 @@ fn status_examples() -> Vec<StatusExample> {
             working(None),
         ),
         (
-            "PreSubmitted, trigger",
+            "PreSubmitted or Submitted after ApiPending",
+            PreSubmitted,
+            "",
+            0.0,
+            Some(ApiPending),
+            None,
+            working(None),
+        ),
+        (
+            "PreSubmitted, trigger, first status",
             PreSubmitted,
             "trigger",
             0.0,
@@ -1612,18 +1807,80 @@ fn status_examples() -> Vec<StatusExample> {
             working(Some(Hold::Trigger)),
         ),
         (
-            "PendingCancel",
+            "PreSubmitted, trigger, after a status",
+            PreSubmitted,
+            "trigger",
+            0.0,
+            Some(PreSubmitted),
+            None,
+            working(Some(Hold::Trigger)),
+        ),
+        (
+            "PreSubmitted, child",
+            PreSubmitted,
+            "child",
+            0.0,
+            None,
+            Some(Place),
+            working(Some(Hold::Child)),
+        ),
+        (
+            "PendingCancel after a status",
             PendingCancel,
             "",
             0.0,
             Some(Submitted),
+            None,
+            OrderMeaning::CancelInFlight,
+        ),
+        (
+            "PendingCancel, first status",
+            PendingCancel,
+            "",
+            0.0,
+            None,
             Some(Cancel),
             OrderMeaning::CancelInFlight,
         ),
-        ("Filled", Filled, "", 911.41, Some(PendingCancel), None, OrderMeaning::Filled),
-        ("Cancelled", Cancelled, "", 0.0, Some(PreSubmitted), Some(Cancel), cancelled(false)),
+        ("Filled from working", Filled, "", 100.0, Some(Submitted), None, OrderMeaning::Filled),
+        (
+            "Filled from PendingCancel",
+            Filled,
+            "",
+            911.41,
+            Some(PendingCancel),
+            Some(Cancel),
+            OrderMeaning::Filled,
+        ),
+        (
+            "Cancelled from working",
+            Cancelled,
+            "",
+            0.0,
+            Some(PreSubmitted),
+            Some(Cancel),
+            cancelled(false),
+        ),
+        (
+            "Cancelled from PendingCancel",
+            Cancelled,
+            "",
+            0.0,
+            Some(PendingCancel),
+            None,
+            cancelled(false),
+        ),
         ("ApiCancelled", ApiCancelled, "", 0.0, Some(ApiPending), Some(Cancel), cancelled(false)),
-        ("Inactive, rejected", Inactive, "", 0.0, Some(PreSubmitted), Some(Place), rejected(true)),
+        ("Inactive, first status", Inactive, "", 0.0, None, Some(Place), OrderMeaning::Inactive),
+        (
+            "Inactive after a status",
+            Inactive,
+            "",
+            0.0,
+            Some(PreSubmitted),
+            None,
+            OrderMeaning::Inactive,
+        ),
         (
             "Inactive, locate",
             Inactive,
@@ -1701,34 +1958,37 @@ fn status_rows_cite_evidence() {
     }
 }
 
+fn why_cell(why: &[Why]) -> String {
+    if why == ANY_WHY {
+        return "any".to_string();
+    }
+    why.iter()
+        .map(|why| match why {
+            Why::Empty => "empty",
+            Why::Trigger => "`trigger`",
+            Why::Locate => "`locate`",
+            Why::Child => "`child`",
+            Why::Other => "another text",
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn fill_cell(fill: &[Fill]) -> String {
+    if fill == ANY_FILL {
+        return "any".to_string();
+    }
+    fill.iter()
+        .map(|fill| match fill {
+            Fill::Zero => "nothing",
+            Fill::Some => "something",
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[test]
 fn docs_mirror_the_status_table() {
-    let why = |why: &[Why]| {
-        if why == ANY_WHY {
-            return "any".to_string();
-        }
-        why.iter()
-            .map(|why| match why {
-                Why::Empty => "empty",
-                Why::Trigger => "`trigger`",
-                Why::Locate => "`locate`",
-                Why::Other => "another text",
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let fill = |fill: &[Fill]| {
-        if fill == ANY_FILL {
-            return "any".to_string();
-        }
-        fill.iter()
-            .map(|fill| match fill {
-                Fill::Zero => "nothing",
-                Fill::Some => "something",
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     let mut table = String::from(
         "| Row | Status | `why_held` | Filled | Last status | Pending | Meaning | Evidence |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
     );
@@ -1741,8 +2001,8 @@ fn docs_mirror_the_status_table() {
         table += &format!(
             "| {} | {kinds} | {} | {} | {} | {} | `{:?}` | {} |\n",
             row.name,
-            why(row.why),
-            fill(row.fill),
+            why_cell(row.why),
+            fill_cell(row.fill),
             last_cell(row.last),
             pending_cell(row.pending),
             row.meaning,
@@ -1750,4 +2010,669 @@ fn docs_mirror_the_status_table() {
         );
     }
     spec_evidence::assert_mirrored("order frames, statuses", &table);
+}
+
+/// Which listing a row is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listing {
+    Open,
+    Completed,
+}
+
+const OPEN: &[Listing] = &[Listing::Open];
+const COMPLETED: &[Listing] = &[Listing::Completed];
+const ANY_LISTING: &[Listing] = &[Listing::Open, Listing::Completed];
+
+/// The `completed_status` text of a completed row, in the classes the rows tell apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Comp {
+    Trader,
+    Rejected,
+    Other,
+}
+
+const ANY_COMP: &[Comp] = &[Comp::Trader, Comp::Rejected, Comp::Other];
+
+fn comp_class(text: &str) -> Comp {
+    if text == "Cancelled by Trader" {
+        Comp::Trader
+    } else if text.starts_with("Rejected by System:") {
+        Comp::Rejected
+    } else {
+        Comp::Other
+    }
+}
+
+/// Every `completed_status` text the tests send: the recorded ones, and near misses.
+const COMPLETED_TEXTS: [&str; 8] = [
+    "",
+    "Cancelled by Trader",
+    "cancelled by trader",
+    "Cancelled by Trader: Fractional",
+    "Rejected by System:",
+    "Rejected by System: Order rejected - reason:The crypto buy order must be Minutes or IOC",
+    "rejected by system:",
+    "Cancelled by System: Partial Decimal Quantity",
+];
+
+struct ListRow {
+    name: &'static str,
+    listing: &'static [Listing],
+    kinds: &'static [Kind],
+    comp: &'static [Comp],
+    fill: &'static [Fill],
+    last: &'static [Last],
+    last_why: &'static [Why],
+    pending: &'static [Pend],
+    meaning: OrderMeaning,
+    evidence: &'static [&'static str],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_row(
+    name: &'static str,
+    listing: &'static [Listing],
+    kinds: &'static [Kind],
+    fill: &'static [Fill],
+    context: (&'static [Last], &'static [Why], &'static [Pend]),
+    meaning: OrderMeaning,
+    evidence: &'static [&'static str],
+) -> ListRow {
+    ListRow {
+        name,
+        listing,
+        kinds,
+        comp: ANY_COMP,
+        fill,
+        last: context.0,
+        last_why: context.1,
+        pending: context.2,
+        meaning,
+        evidence,
+    }
+}
+
+const LIST_FALLBACK: &str = "another listed row";
+
+fn list_rows() -> Vec<ListRow> {
+    use Kind::*;
+    const NONE_OR_FILLED: &[Last] = &[Last::None, Last::Filled];
+    const NONE_OR_CANCELLED: &[Last] = &[Last::None, Last::Cancelled];
+    const NONE_OR_INACTIVE: &[Last] = &[Last::None, Last::Inactive];
+    const NONE_OR_WORKING: &[Last] = &[Last::None, Last::Working];
+    const INACTIVE: &[Last] = &[Last::Inactive];
+    const LOCATE: &[Why] = &[Why::Locate];
+    const TRIGGER: &[Why] = &[Why::Trigger];
+    let mut rows = vec![
+        list_row(
+            "open: PendingSubmit",
+            OPEN,
+            &[PendingSubmit],
+            ZERO,
+            (NO_STATUS, EMPTY, PLACE),
+            working(Some(Hold::Unacknowledged)),
+            &[OPTION_ACK],
+        ),
+        list_row(
+            "open: working, not held",
+            OPEN,
+            &[PreSubmitted, Submitted],
+            ZERO,
+            (WORKING, EMPTY, NO_REQUEST),
+            working(None),
+            &[OPEN_EXCLUDES],
+        ),
+        list_row(
+            "open: PreSubmitted, trigger",
+            OPEN,
+            &[PreSubmitted],
+            ZERO,
+            (WORKING, TRIGGER, NO_REQUEST),
+            working(Some(Hold::Trigger)),
+            &[REFUSED_MODIFIES, WHY_HELD],
+        ),
+        list_row(
+            "open: PendingCancel",
+            OPEN,
+            &[PendingCancel],
+            ZERO,
+            (NONE_OR_WORKING, EMPTY, CANCEL),
+            OrderMeaning::CancelInFlight,
+            &[WEEKEND_CANCEL, NON_US],
+        ),
+        list_row(
+            "open: Inactive",
+            OPEN,
+            &[Inactive],
+            ZERO,
+            (INACTIVE, EMPTY, NO_REQUEST),
+            OrderMeaning::Inactive,
+            &[REJECTED_201],
+        ),
+        list_row(
+            "open: Inactive, locate",
+            OPEN,
+            &[Inactive],
+            ZERO,
+            (INACTIVE, LOCATE, ANY_PEND),
+            working(Some(Hold::Locate)),
+            &[ASSUMED_LOCATE],
+        ),
+        list_row(
+            "completed: Filled",
+            COMPLETED,
+            &[Filled],
+            &[Fill::Some],
+            (NONE_OR_FILLED, EMPTY, NO_REQUEST),
+            OrderMeaning::Filled,
+            &[COMPLETED_TOTAL],
+        ),
+        list_row(
+            "completed: cancelled by the trader",
+            COMPLETED,
+            &[Cancelled],
+            ANY_FILL,
+            (NONE_OR_CANCELLED, EMPTY, NO_REQUEST),
+            cancelled(false),
+            &[COMPLETED_IDS, COMPLETED_TOTAL],
+        ),
+        list_row(
+            "completed: rejected by the system",
+            COMPLETED,
+            &[Cancelled],
+            ZERO,
+            (NONE_OR_INACTIVE, EMPTY, NO_REQUEST),
+            rejected(true),
+            &[CRYPTO, REJECTED_201],
+        ),
+        list_row(
+            "a listed status the crate does not model",
+            ANY_LISTING,
+            &[Unknown],
+            ANY_FILL,
+            (ANY_LAST, ANY_WHY, ANY_PEND),
+            OrderMeaning::Unmodeled,
+            &["LIBRARY: a status string this version of the crate does not model"],
+        ),
+        list_row(
+            LIST_FALLBACK,
+            ANY_LISTING,
+            &KINDS,
+            ANY_FILL,
+            (ANY_LAST, ANY_WHY, ANY_PEND),
+            OrderMeaning::Unsettled,
+            &[LIBRARY_NOT_RECORDED],
+        ),
+    ];
+    for row in &mut rows {
+        row.comp = match row.name {
+            "completed: cancelled by the trader" => &[Comp::Trader],
+            "completed: rejected by the system" => &[Comp::Rejected],
+            _ => ANY_COMP,
+        };
+    }
+    rows
+}
+
+fn listed_input(kind: Kind, fill: Fill, completed: bool, text: &str) -> OrderData {
+    OrderData {
+        order: Order {
+            filled_quantity: fill_amount(fill),
+            ..Default::default()
+        },
+        order_state: OrderState {
+            status: status_kind(kind),
+            completed_status: if completed { text.to_string() } else { String::new() },
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+impl ListRow {
+    #[allow(clippy::too_many_arguments)]
+    fn covers(&self, listing: Listing, kind: Kind, comp: Comp, fill: Fill, last: Last, why: Why, pending: Pend) -> bool {
+        self.listing.contains(&listing)
+            && self.kinds.contains(&kind)
+            && (listing == Listing::Open || self.comp.contains(&comp))
+            && self.fill.contains(&fill)
+            && self.last.contains(&last)
+            && self.last_why.contains(&why)
+            && self.pending.contains(&pending)
+    }
+}
+
+/// The last statuses a list reader can hold, with the `why_held` of each: none, or every kind
+/// with each class of `why_held`.
+fn listed_contexts() -> Vec<(Option<OrderStatusKind>, Why)> {
+    let mut contexts = vec![(None, Why::Empty)];
+    for last in last_statuses().into_iter().flatten() {
+        for (why, _) in WHY_INPUTS.iter().take(5) {
+            contexts.push((Some(last.clone()), *why));
+        }
+    }
+    contexts
+}
+
+#[test]
+fn every_listed_row_and_context_meets_exactly_one_row() {
+    let rows = list_rows();
+    let mut combinations = 0;
+    for listing in [Listing::Open, Listing::Completed] {
+        for kind in KINDS {
+            for fill in ANY_FILL {
+                let texts: &[&str] = if listing == Listing::Open { &[""] } else { &COMPLETED_TEXTS };
+                for text in texts {
+                    for (last, last_why) in listed_contexts() {
+                        for pending in pending_requests() {
+                            let specific: Vec<_> = rows
+                                .iter()
+                                .filter(|row| {
+                                    row.name != LIST_FALLBACK
+                                        && row.covers(
+                                            listing,
+                                            kind,
+                                            comp_class(text),
+                                            *fill,
+                                            last_class(last.as_ref()),
+                                            last_why,
+                                            pend_class(pending),
+                                        )
+                                })
+                                .collect();
+                            let covering: Vec<_> = if specific.is_empty() {
+                                rows.iter().filter(|row| row.name == LIST_FALLBACK).collect()
+                            } else {
+                                specific
+                            };
+                            let case = format!("{listing:?} {kind:?} {fill:?} {text:?}, last {last:?} ({last_why:?}), pending {pending:?}");
+                            assert_eq!(
+                                covering.len(),
+                                1,
+                                "{case}: rows {:?}",
+                                covering.iter().map(|row| row.name).collect::<Vec<_>>()
+                            );
+                            let data = listed_input(kind, *fill, listing == Listing::Completed, text);
+                            let last_status = last.as_ref().map(|kind| OrderStatus {
+                                status: kind.clone(),
+                                why_held: why_text(last_why).to_string(),
+                                ..Default::default()
+                            });
+                            let context = OrderContext {
+                                last_status: last_status.as_ref(),
+                                pending,
+                            };
+                            let meaning = order_meaning(
+                                OrderFrame::Listed {
+                                    order: &data,
+                                    completed: listing == Listing::Completed,
+                                },
+                                &context,
+                            );
+                            assert_eq!(meaning, Some(covering[0].meaning.clone()), "{case}: row {:?}", covering[0].name);
+                            combinations += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(combinations, 10 * 2 * (1 + COMPLETED_TEXTS.len()) * (1 + 10 * 5) * 4);
+}
+
+/// A hand-written case for each listing row: the listing, the status, `filled`, the
+/// `completed_status`, the last status with its `why_held`, the pending request, and the meaning.
+type ListExample = (
+    &'static str,
+    bool,
+    OrderStatusKind,
+    f64,
+    &'static str,
+    Option<(OrderStatusKind, &'static str)>,
+    Option<OrderRequest>,
+    OrderMeaning,
+);
+
+fn list_examples() -> Vec<ListExample> {
+    use OrderRequest::{Cancel, Place};
+    use OrderStatusKind::{Cancelled, Filled, Inactive, PendingCancel, PendingSubmit, PreSubmitted, Submitted};
+    vec![
+        (
+            "open: PendingSubmit",
+            false,
+            PendingSubmit,
+            0.0,
+            "",
+            None,
+            Some(Place),
+            working(Some(Hold::Unacknowledged)),
+        ),
+        (
+            "open: working, not held",
+            false,
+            Submitted,
+            0.0,
+            "",
+            Some((Submitted, "")),
+            None,
+            working(None),
+        ),
+        (
+            "open: PreSubmitted, trigger",
+            false,
+            PreSubmitted,
+            0.0,
+            "",
+            Some((PreSubmitted, "trigger")),
+            None,
+            working(Some(Hold::Trigger)),
+        ),
+        (
+            "open: PendingCancel",
+            false,
+            PendingCancel,
+            0.0,
+            "",
+            Some((PreSubmitted, "")),
+            Some(Cancel),
+            OrderMeaning::CancelInFlight,
+        ),
+        (
+            "open: Inactive",
+            false,
+            Inactive,
+            0.0,
+            "",
+            Some((Inactive, "")),
+            None,
+            OrderMeaning::Inactive,
+        ),
+        (
+            "open: Inactive, locate",
+            false,
+            Inactive,
+            0.0,
+            "",
+            Some((Inactive, "locate")),
+            None,
+            working(Some(Hold::Locate)),
+        ),
+        ("completed: Filled", true, Filled, 1.0, "", None, None, OrderMeaning::Filled),
+        (
+            "completed: cancelled by the trader",
+            true,
+            Cancelled,
+            0.0,
+            "Cancelled by Trader",
+            None,
+            None,
+            cancelled(false),
+        ),
+        (
+            "completed: rejected by the system",
+            true,
+            Cancelled,
+            0.0,
+            "Rejected by System: Order rejected - reason:The crypto buy order must be Minutes or IOC",
+            Some((Inactive, "")),
+            None,
+            rejected(true),
+        ),
+        (
+            "a listed status the crate does not model",
+            true,
+            OrderStatusKind::Unknown("Frozen".to_string()),
+            0.0,
+            "",
+            None,
+            None,
+            OrderMeaning::Unmodeled,
+        ),
+        (LIST_FALLBACK, false, Filled, 1.0, "", None, None, OrderMeaning::Unsettled),
+    ]
+}
+
+#[test]
+fn each_listing_row_has_an_example_that_the_function_answers() {
+    let examples = list_examples();
+    for row in list_rows() {
+        assert_eq!(
+            examples.iter().filter(|example| example.0 == row.name).count(),
+            1,
+            "{}: examples",
+            row.name
+        );
+    }
+    for (name, completed, kind, filled, text, last, pending, expected) in examples {
+        let data = OrderData {
+            order: Order {
+                filled_quantity: filled,
+                ..Default::default()
+            },
+            order_state: OrderState {
+                status: kind,
+                completed_status: text.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let last_status = last.map(|(kind, why)| OrderStatus {
+            status: kind,
+            why_held: why.to_string(),
+            ..Default::default()
+        });
+        let context = OrderContext {
+            last_status: last_status.as_ref(),
+            pending,
+        };
+
+        let meaning = order_meaning(OrderFrame::Listed { order: &data, completed }, &context);
+
+        assert_eq!(meaning, Some(expected), "{name}");
+    }
+}
+
+#[test]
+fn listing_rows_cite_evidence() {
+    for row in list_rows() {
+        spec_evidence::check(row.name, row.evidence);
+    }
+}
+
+#[test]
+fn docs_mirror_the_listing_table() {
+    let mut table = String::from(
+        "| Row | Listing | Status | `completed_status` | Filled | Last status | Its `why_held` | Pending | Meaning | Evidence |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for row in list_rows() {
+        let listing = if row.listing == ANY_LISTING {
+            "any"
+        } else if row.listing == OPEN {
+            "open"
+        } else {
+            "completed"
+        };
+        let kinds = if row.kinds == KINDS {
+            "any".to_string()
+        } else {
+            row.kinds.iter().map(|kind| format!("`{kind:?}`")).collect::<Vec<_>>().join(", ")
+        };
+        let comp = if row.listing == OPEN {
+            "n/a".to_string()
+        } else if row.comp == ANY_COMP {
+            "any".to_string()
+        } else {
+            row.comp
+                .iter()
+                .map(|comp| match comp {
+                    Comp::Trader => "`Cancelled by Trader`",
+                    Comp::Rejected => "starts `Rejected by System:`",
+                    Comp::Other => "another text",
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        table += &format!(
+            "| {} | {listing} | {kinds} | {comp} | {} | {} | {} | {} | `{:?}` | {} |\n",
+            row.name,
+            fill_cell(row.fill),
+            last_cell(row.last),
+            why_cell(row.last_why),
+            pending_cell(row.pending),
+            row.meaning,
+            spec_evidence::cell(row.evidence)
+        );
+    }
+    spec_evidence::assert_mirrored("order frames, listings", &table);
+}
+
+/// A caller that keeps `OrderContext` by the rules on `OrderContext::pending`, and the frames
+/// it sees for one order.
+struct Caller {
+    last: Option<OrderStatus>,
+    pending: Option<OrderRequest>,
+}
+
+enum Seen {
+    Status(OrderStatusKind, &'static str, f64),
+    Notice(i32, &'static str),
+    Send(OrderRequest),
+}
+
+impl Caller {
+    /// Apply `seen`, and return what `order_meaning` says for it with the context before it.
+    fn see(&mut self, seen: Seen) -> Option<OrderMeaning> {
+        let context = OrderContext {
+            last_status: self.last.as_ref(),
+            pending: self.pending,
+        };
+        match seen {
+            Seen::Send(request) => {
+                self.pending = Some(request);
+                None
+            }
+            Seen::Status(kind, why_held, filled) => {
+                let status = OrderStatus {
+                    status: kind.clone(),
+                    why_held: why_held.to_string(),
+                    filled,
+                    ..Default::default()
+                };
+                let meaning = order_meaning(OrderFrame::Status(&status), &context);
+                if self.pending == Some(OrderRequest::Place) {
+                    self.pending = None;
+                }
+                if matches!(kind, OrderStatusKind::Filled | OrderStatusKind::Cancelled | OrderStatusKind::ApiCancelled)
+                    && self.pending == Some(OrderRequest::Cancel)
+                {
+                    self.pending = None;
+                }
+                self.last = Some(status);
+                meaning
+            }
+            Seen::Notice(code, text) => {
+                let notice = test_notice(code, text);
+                let meaning = order_meaning(OrderFrame::Notice(&notice), &context);
+                if self.pending == Some(OrderRequest::Place) {
+                    self.pending = None;
+                }
+                match meaning {
+                    Some(OrderMeaning::ModifyRefused { .. }) if self.pending == Some(OrderRequest::Modify) => self.pending = None,
+                    Some(OrderMeaning::CancelRefused(_)) if self.pending == Some(OrderRequest::Cancel) => self.pending = None,
+                    _ => {}
+                }
+                meaning
+            }
+        }
+    }
+}
+
+fn walk(steps: Vec<(Seen, Option<OrderMeaning>)>) {
+    let mut caller = Caller { last: None, pending: None };
+    for (index, (seen, expected)) in steps.into_iter().enumerate() {
+        assert_eq!(caller.see(seen), expected, "step {index}");
+    }
+}
+
+#[test]
+fn a_plain_fill_is_working_then_filled() {
+    use OrderStatusKind::{Filled, PreSubmitted, Submitted};
+    walk(vec![
+        (Seen::Send(OrderRequest::Place), None),
+        (Seen::Status(PreSubmitted, "", 0.0), Some(working(None))),
+        (Seen::Status(Submitted, "", 0.0), Some(working(None))),
+        (Seen::Status(Filled, "", 100.0), Some(OrderMeaning::Filled)),
+    ]);
+}
+
+#[test]
+fn a_rejection_is_inactive_then_rejected_in_both_recorded_sequences() {
+    use OrderStatusKind::{Inactive, PreSubmitted};
+    walk(vec![
+        (Seen::Send(OrderRequest::Place), None),
+        (Seen::Status(Inactive, "", 0.0), Some(OrderMeaning::Inactive)),
+        (Seen::Notice(201, TEXT_201_TOO_LARGE), Some(rejected(true))),
+    ]);
+    walk(vec![
+        (Seen::Send(OrderRequest::Place), None),
+        (Seen::Status(PreSubmitted, "", 0.0), Some(working(None))),
+        (Seen::Status(Inactive, "", 0.0), Some(OrderMeaning::Inactive)),
+        (Seen::Notice(201, TEXT_201_TOO_LARGE), Some(rejected(true))),
+    ]);
+}
+
+#[test]
+fn a_201_before_the_inactive_status_rejects_and_the_status_then_settles_nothing() {
+    walk(vec![
+        (Seen::Send(OrderRequest::Place), None),
+        (Seen::Notice(201, TEXT_201_TOO_LARGE), Some(rejected(true))),
+        (Seen::Status(OrderStatusKind::Inactive, "", 0.0), Some(OrderMeaning::Unsettled)),
+    ]);
+}
+
+#[test]
+fn a_cancel_ends_with_the_status_and_its_202() {
+    use OrderStatusKind::{Cancelled, PreSubmitted};
+    walk(vec![
+        (Seen::Send(OrderRequest::Place), None),
+        (Seen::Status(PreSubmitted, "", 0.0), Some(working(None))),
+        (Seen::Send(OrderRequest::Cancel), None),
+        (Seen::Status(Cancelled, "", 0.0), Some(cancelled(false))),
+        (Seen::Notice(202, TEXT_202_EMPTY), Some(cancelled(false))),
+    ]);
+}
+
+#[test]
+fn a_held_order_is_discarded_by_a_cancel() {
+    walk(vec![
+        (Seen::Send(OrderRequest::Cancel), None),
+        (Seen::Status(OrderStatusKind::Cancelled, "", 0.0), Some(OrderMeaning::Unsettled)),
+        (Seen::Notice(202, TEXT_202_DISCARDED), Some(cancelled(true))),
+        (Seen::Notice(161, TEXT_161), Some(cancelled(true))),
+    ]);
+}
+
+#[test]
+fn a_change_refused_after_its_echo_is_refused() {
+    use OrderStatusKind::Submitted;
+    walk(vec![
+        (Seen::Send(OrderRequest::Place), None),
+        (Seen::Status(Submitted, "", 0.0), Some(working(None))),
+        (Seen::Send(OrderRequest::Modify), None),
+        (Seen::Status(Submitted, "", 0.0), Some(working(None))),
+        (Seen::Notice(201, TEXT_201_INVALID_PRICE), Some(modify_refused(false))),
+    ]);
+}
+
+#[test]
+fn a_change_overtaken_by_fills_is_refused_after_filled() {
+    use OrderStatusKind::{Filled, PendingSubmit, Submitted};
+    walk(vec![
+        (Seen::Send(OrderRequest::Place), None),
+        (Seen::Status(Submitted, "", 0.0), Some(working(None))),
+        (Seen::Send(OrderRequest::Modify), None),
+        (Seen::Status(PendingSubmit, "", 100.0), Some(working(Some(Hold::Unacknowledged)))),
+        (Seen::Status(Filled, "", 200.0), Some(OrderMeaning::Filled)),
+        (Seen::Notice(201, TEXT_201_FILLED), Some(modify_refused(true))),
+    ]);
 }
