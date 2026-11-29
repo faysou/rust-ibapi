@@ -3,10 +3,11 @@ use std::time::{Duration, Instant};
 
 use super::common::fill::{lookup_wait, FillTracker};
 use super::common::lookup::{recheck_delay, OrderKey};
+use super::common::what_if::{reply_deadline, WhatIfReply};
 use super::common::{decoders, encoders, verify};
 use super::{
-    ApiOnly, AutoBind, CancelOrder, ClientBound, ExecutionFilter, Executions, ExerciseOptionsBuilder, OcaType, OrderBuilder, OrderCancel,
-    OrderLookup, OrderOutcome, OrderStatus, OrderUpdate, Orders, PlaceOrder,
+    ApiOnly, AutoBind, CancelOrder, ClientBound, ExecutionFilter, Executions, ExerciseOptionsBuilder, OcaType, Order, OrderBuilder, OrderCancel,
+    OrderLookup, OrderOutcome, OrderState, OrderStatus, OrderUpdate, Orders, PlaceOrder,
 };
 use crate::client::blocking::Subscription;
 use crate::common::request_helpers::{self, expect_proto, ONE_SHOT_TIMEOUT};
@@ -53,6 +54,14 @@ impl Client {
     /// placed while it is still arriving can get an id TWS refuses. Use
     /// [`open_orders`](Self::open_orders) when this client's orders are enough.
     ///
+    /// Overlapping requests each read their own reply. A request dropped before its
+    /// `OpenOrderEnd` arrives, abandoned mid-reply or after the caller's own timeout, stays
+    /// counted: replies carry no request id and TWS also sends `OpenOrder` frames unsolicited,
+    /// so the rest of an abandoned reply cannot be told from a later request's. A later
+    /// `all_open_orders` or [`open_orders`](Self::open_orders) call passes over the
+    /// abandoned reply before reading its own, and waits for it while TWS has not sent it.
+    /// Reconnecting resets the count.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -79,6 +88,15 @@ impl Client {
     ///
     /// # Arguments
     /// * `auto_bind` - [`AutoBind::Yes`] assigns newly created orders an API order ID and implicitly associates them with this client; with [`AutoBind::No`] future orders are not bound.
+    ///
+    /// TWS sends nothing in reply to the request itself and the stream has no
+    /// end marker: it runs until dropped. Besides orders bound from TWS, it
+    /// yields the `OpenOrder` and `OrderStatus` frames of this client's own
+    /// orders and of any [`open_orders`](Self::open_orders) or
+    /// [`all_open_orders`](Self::all_open_orders) reply on the same
+    /// connection, but not their `OpenOrderEnd`, so those requests don't end
+    /// it. Live (2026-11-25), an order another API client placed reached it
+    /// only through such a reply.
     ///
     /// # Examples
     ///
@@ -109,6 +127,15 @@ impl Client {
     /// [`SubscriptionItem::Notice`](crate::subscriptions::SubscriptionItem);
     /// the subscription stays open until dropped, so break once cancellation
     /// is observed.
+    ///
+    /// The order's [`place_order`](Self::place_order) subscription, if one is
+    /// open, keeps receiving the order's events. Both subscriptions yield the
+    /// order's statuses, `Cancelled` included, and the 202 notice; fills and
+    /// commission reports reach only the `place_order` subscription, since
+    /// [`CancelOrder`] has no variant for them. A refused cancel (10147 for an
+    /// unknown order, 10148 for a finished one) ends only this subscription;
+    /// the `place_order` subscription receives the error as a notice, also when
+    /// this subscription is dropped before TWS answers.
     ///
     /// Sends an immediate cancel with default [`OrderCancel`] fields (no manual cancel
     /// time, operator ID or manual order indicator). To set any of them, use
@@ -196,6 +223,13 @@ impl Client {
 
     /// Requests completed [`crate::orders::Order`]s.
     ///
+    /// Overlapping requests each read their own reply. A request dropped before its
+    /// `CompletedOrdersEnd` arrives, abandoned mid-reply or after the caller's own timeout,
+    /// stays counted: replies carry no request id, so the rest of an abandoned reply cannot be
+    /// told from a later request's. A later `completed_orders` call passes over the abandoned
+    /// reply before reading its own, and waits for it while TWS has not sent it. Reconnecting
+    /// resets the count.
+    ///
     /// A completed order's `total_quantity` is the quantity left unfilled, not the size
     /// ordered: `0` for a filled order. The size ordered is `total_quantity + filled_quantity`.
     /// [`OrderData::completed_order_status`](crate::orders::OrderData::completed_order_status)
@@ -238,6 +272,12 @@ impl Client {
     /// Along with the [`crate::orders::ExecutionData`], the [`crate::orders::CommissionAndFeesReport`] will also be returned.
     /// To join each commission to its execution, read the reply with
     /// `collect_to_end_within` and pass it to [`FillMatcher::pair_executions`](crate::orders::FillMatcher::pair_executions).
+    ///
+    /// Each execution row reaches the subscription for its request. Commission reports
+    /// contain an execution id and no request id. Until this reply ends, it receives
+    /// reports for every execution it lists, including reports shared with an
+    /// overlapping reply or the live stream. Repeated copies of the current report
+    /// are suppressed. Use `execution_id` to apply a changed report to the same execution.
     /// When requesting executions, a filter can be specified to receive only a subset of them
     ///
     /// # Arguments
@@ -369,6 +409,14 @@ impl Client {
     /// Requests all open orders places by this specific API client (identified by the API client id).
     /// For client ID 0, this will bind previous manual TWS orders.
     ///
+    /// Overlapping requests each read their own reply. A request dropped before its
+    /// `OpenOrderEnd` arrives, abandoned mid-reply or after the caller's own timeout, stays
+    /// counted: replies carry no request id and TWS also sends `OpenOrder` frames unsolicited,
+    /// so the rest of an abandoned reply cannot be told from a later request's. A later
+    /// `open_orders` or [`all_open_orders`](Self::all_open_orders) call passes over the
+    /// abandoned reply before reading its own, and waits for it while TWS has not sent it.
+    /// Reconnecting resets the count.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -395,6 +443,48 @@ impl Client {
     ///
     /// Submits an [`crate::orders::Order`] using [Client] for the given [Contract].
     /// Upon successful submission, the client will start receiving events related to the order's activity via the subscription, including order status updates and execution reports.
+    ///
+    /// The subscription keeps receiving the order's events after
+    /// [`cancel_order`](Self::cancel_order) or a modify (another `place_order`
+    /// with the same ID): each opens its own subscription beside this one, and
+    /// every subscription on the order ID receives each event once. After a
+    /// cancel, this subscription yields the `Cancelled` status and the 202
+    /// notice too, as well as fills and commission reports that arrive after
+    /// the cancel was sent.
+    ///
+    /// To modify a working order, call `place_order` again with its order ID, its contract and
+    /// the full order with the changed fields: clone the order you placed, or take
+    /// [`order`](crate::orders::OrderData::order) and [`contract`](crate::orders::OrderData::contract)
+    /// from [`open_orders`](Self::open_orders). TWS keeps the order's perm ID and answers an
+    /// accepted modify with the order's open order and status. Only the client that placed the
+    /// order can modify it: TWS reads the same ID from another client as a new order. TWS
+    /// (live: 2026-11-24, server 223; `docs/wire-facts/orders.md#modifying-an-order`):
+    ///
+    /// - accepts a new limit price, quantity or time in force;
+    /// - refuses another action or contract with 105, and another order type with 329;
+    /// - refuses a zero quantity with 321, so send every field, not only the changed ones;
+    /// - reads the quantity as the order's total, filled shares included: on a partly filled
+    ///   order it refuses the filled quantity with 434, and a smaller one with 355 sent under
+    ///   order ID 0, which reaches no subscription on the order, only
+    ///   [`order_update_stream`](Self::order_update_stream);
+    /// - refuses the ID of a filled, cancelled or rejected order with 104, and of an order it
+    ///   has not acknowledged yet with 103. A modify that a fill overtakes draws 201 ("Order is
+    ///   already filled") after the `Filled` status; until then the order echoes the new terms
+    ///   with status `PendingSubmit` while it fills on the old ones;
+    /// - sends nothing for a modify of a held order (`transmit` false); the modify that sets
+    ///   `transmit` releases it with the new terms.
+    ///
+    /// A refused modify leaves the order working. TWS sends its error on the order ID, which
+    /// does not say which request it answers. An error ends the subscription for the most
+    /// recently written request. An error that arrives during a socket write follows the
+    /// newer request if the write succeeds, or the earlier request if the write fails
+    /// before sending the frame. If the write's outcome is uncertain and the connection
+    /// resets, queued order errors are delivered as notices before the connection error.
+    /// Earlier subscriptions receive order errors as notices and keep receiving events
+    /// after the newer subscription is dropped. A modify sent with [`submit_order`](Self::submit_order) opens no subscription:
+    /// if this is the order's only subscription, a refusal of that modify ends it with the
+    /// error while the order goes on working. Send modifies with `place_order` to keep this
+    /// subscription open.
     ///
     /// # Orders placed during an outage
     ///
@@ -462,6 +552,90 @@ impl Client {
         let subscription = self.send_order(checked_id, request)?;
 
         Ok(Subscription::new(Arc::clone(&self.message_bus), subscription, self.decoder_context()))
+    }
+
+    /// Analyzes `order` for margin and commission (what-if): TWS evaluates it without placing it.
+    ///
+    /// For an order built elsewhere; [`OrderBuilder::analyze`]
+    /// calls this with the client's [`next_order_id`](Client::next_order_id). Sends a copy of
+    /// `order` with [`what_if`](crate::orders::Order::what_if) set and
+    /// [`order_id`](crate::orders::Order::order_id) set to `order_id`, the id it is sent under,
+    /// so `order` itself is not changed and needs neither.
+    ///
+    /// TWS treats `order_id` as used once the what-if is sent: a later order or what-if under the
+    /// same id, or under a lower one, draws 103 "Duplicate order id" (live: 2026-11-24, server
+    /// 223; `docs/wire-facts/orders.md#what-if-order-ids`). Pass an id from the same sequence as
+    /// the ids passed to [`place_order`](Client::place_order).
+    ///
+    /// Returns the order state that carries the margins and commission. TWS answers some orders
+    /// (live: US stock limit orders) with a warning-only frame first; the returned state keeps
+    /// that frame's [`warning_text`](crate::orders::OrderState::warning_text) (live: 2026-11-24,
+    /// server 223; `docs/wire-facts/orders.md#what-if-answer-frames`).
+    ///
+    /// The answer's frames also reach [`order_update_stream`](Client::order_update_stream), as
+    /// every order frame does, with `order.what_if` set; a stream consumer that analyzes through
+    /// this call can skip them.
+    ///
+    /// # Errors
+    /// - [`Error::OrderIdInRequestRange`] if `order_id`, or a `parent_id` or preset attached-order id on `order`, is at or above 1,500,000,000 (reserved for request ids).
+    /// - [`Error::Validation`], with nothing sent, for an [`ext_operator`](crate::orders::Order::ext_operator) TWS would reject.
+    /// - The error TWS returns if it rejects the what-if order, including the 201 for an order the account's margin cannot carry.
+    /// - [`Error::UnexpectedEndOfStream`] if the reply ends without the order's state.
+    /// - [`Error::Timeout`] if the order's state has not come within the client's
+    ///   [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout),
+    ///   which defaults to 30 seconds. A configured duration outside the clock's range
+    ///   waits without a deadline. TWS sends no end marker for a what-if order, so a
+    ///   warning-only frame or a missing rejection can leave the client waiting for the
+    ///   rest of the reply.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::contracts::Contract;
+    /// use ibapi::orders::{order_builder, Action};
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// let contract = Contract::stock("AAPL").build();
+    /// let order = order_builder::limit_order(Action::Buy, 100.0, 150.0);
+    ///
+    /// let state = client.analyze_order(client.next_order_id(), &contract, &order).expect("analyze failed");
+    /// println!(
+    ///     "initial margin {:?} -> {:?}, commission {:?} {}",
+    ///     state.initial_margin_before, state.initial_margin_after, state.commission_and_fees, state.commission_and_fees_currency
+    /// );
+    /// ```
+    pub fn analyze_order(&self, order_id: impl Into<OrderId>, contract: &Contract, order: &super::Order) -> Result<OrderState, Error> {
+        let order_id: OrderId = order_id.into();
+        let order = super::Order {
+            order_id: order_id.value(),
+            what_if: true,
+            ..order.clone()
+        };
+
+        let responses = self.place_order(order_id, contract, &order)?;
+
+        // `?` propagates a rejected what-if order (#735), including the 201 that follows the
+        // margins of an order the account cannot carry.
+        let deadline = reply_deadline(Instant::now(), self.one_shot_timeout());
+        let mut reply = WhatIfReply::default();
+        loop {
+            let response = match deadline {
+                Some(deadline) => responses.next_before(deadline),
+                None => responses.next(),
+            };
+            match response {
+                Some(item) => {
+                    if let SubscriptionItem::Data(PlaceOrder::OpenOrder(order_data)) = item? {
+                        if let Some(state) = reply.observe(order_data.order_state) {
+                            return Ok(state);
+                        }
+                    }
+                }
+                None if deadline.is_some_and(|deadline| Instant::now() >= deadline) => return Err(Error::Timeout),
+                None => return Err(Error::UnexpectedEndOfStream),
+            }
+        }
     }
 
     /// Submits or modifies an [`crate::orders::Order`] without returning a subscription.
@@ -593,6 +767,27 @@ impl Client {
         Ok(orders.iter().map(|(_, order)| order.order_id).collect())
     }
 
+    /// Sends caller-linked orders in the supplied order and sets `transmit` on the last one only.
+    ///
+    /// Assign distinct, nonzero [`Order::order_id`] values and set the links, such as
+    /// [`Order::parent_id`], before calling this method. Keep those ids for reconciliation.
+    ///
+    /// # Errors
+    ///
+    /// An empty list returns [`Error::InvalidArgument`]. An unset or repeated order id returns
+    /// [`Error::Validation`]. Every order is checked and encoded before sending any, so any
+    /// validation or encoding failure leaves the whole list unsent.
+    ///
+    /// A send that stops partway returns [`Error::OrdersPartiallySent`]. Its `sent` ids may
+    /// be at TWS, including the order whose write failed. Its `not_sent` ids were never written.
+    /// If the client is reconnecting and refuses the first send before writing, the error is
+    /// [`Error::Reconnecting`]. Use the `sent` ids to cancel orders after reconnecting with the
+    /// same client id. Held orders are absent from [`Client::open_orders`].
+    pub fn submit_linked_orders(&self, mut orders: Vec<(Contract, Order)>) -> Result<(), Error> {
+        verify::prepare_linked_orders(&mut orders)?;
+        self.submit_orders(orders.iter().map(|(contract, order)| (OrderId::from(order.order_id), contract, order)))
+    }
+
     /// Creates a subscription stream for receiving real-time order updates.
     ///
     /// This method establishes a stream that receives all order-related events including:
@@ -666,6 +861,15 @@ impl Client {
     /// [`ExecutionData`](crate::orders::ExecutionData) it belongs to, feed both to a
     /// [`FillMatcher`](crate::orders::FillMatcher): they share `execution_id`, and the
     /// matcher joins them in either arrival order.
+    ///
+    /// The stream carries live executions and commission reports for this client's
+    /// known live execution ids. A changed commission can arrive during an
+    /// [`executions`](Self::executions) reply. TWS provides the execution id but no
+    /// request id on a commission report, so its source is ambiguous when replies overlap.
+    ///
+    /// The client drops reports without a known execution id and logs the first
+    /// unmatched report per connection. Use [`executions`](Self::executions) to
+    /// reconcile missing commissions after a warning or a reconnect.
     ///
     /// # Gaps and recovery
     ///
