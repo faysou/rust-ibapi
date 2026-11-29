@@ -187,3 +187,35 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
 - **Run on paper TWS:** in the outage runs, record whether a 1101 or 1102 ever comes before every
   HMDS farm has reported OK. In seven runs both HMDS OKs came before the 1102.
 - **When:** needs an outage; a weekend is fine.
+
+### Start a client with connect_retry_for while TWS restarts, and record each attempt's error
+
+- **Rows:** connect retry: a refused port and a reset handshake are retried, any failure after a
+  10141 is retried, and how other failures of a restarting TWS present.
+- **Run on paper TWS:** on macOS a first connect met the refusals and the reset after 10141, and
+  ended on notice 10141 when the budget ran out at a disclaimer that waited
+  ([A paper TWS waiting at its disclaimer after a restart](wire-facts/protocol.md#a-paper-tws-waiting-at-its-disclaimer-after-a-restart)).
+  Repeat on Linux or Windows: restart TWS, start a client with `connect_retry_for(60 s)` during
+  it, log each attempt's error and notice, and record whether the close after 10141 surfaces as a
+  reset or as end of file, and whether a startup reply can time out.
+- **Run, live account:** connect to a live TWS while it restarts, and record that no 10141
+  arrives, so only the refused port and the reset are retried there.
+- **When:** a weekend is fine.
+
+### Subscriptions and orders after a restart that waited at the disclaimer
+
+- **Rows:** none yet; [TWS restart and reconnect](wire-facts/protocol.md#tws-restart-and-reconnect)
+  records a restart that cleared by itself.
+- **Run on paper TWS:** keep streams in `Client::resubscribing`, plain subscriptions, a held order
+  and a resting order open across a weekend restart. Accept the disclaimer after some minutes and
+  record which streams reopen, whether both orders are listed, and whether 1100, 1101 or 1102
+  arrive on the new session. The 2026-11-29 run could not connect again before the disclaimer was
+  accepted.
+- **When:** a weekend, with a person to accept the disclaimer.
+
+### Connect to TWS with its API disabled, and from a host it does not trust, and record each error
+
+- **Rows:** connect retry: a refused port is retried, a closed handshake is not.
+- **Run on paper TWS:** disable "Enable ActiveX and Socket Clients" and connect; then connect from
+  a host missing from "Trusted IPs" (TWS asks, or refuses); record the error each gives.
+- **When:** a weekend is fine.

@@ -61,6 +61,8 @@ pub(super) struct BuilderState {
     pub(super) rate_limiter: Option<RateLimiter>,
     /// `None` (the default) leaves request-id one-shots unbounded.
     pub(super) one_shot_timeout: Option<Duration>,
+    /// `None` (the default) fails the first connect on its first error.
+    pub(super) connect_retry: Option<Duration>,
 }
 
 impl Default for BuilderState {
@@ -75,6 +77,7 @@ impl Default for BuilderState {
             max_reconnect_attempts: Some(MAX_RECONNECT_ATTEMPTS),
             rate_limiter: None,
             one_shot_timeout: None,
+            connect_retry: None,
         }
     }
 }
@@ -85,6 +88,7 @@ pub(crate) struct ClientConfig {
     pub(crate) connection: ConnectionConfig,
     pub(crate) rate_limiter: Option<RateLimiter>,
     pub(crate) one_shot_timeout: Option<Duration>,
+    pub(crate) connect_retry: Option<Duration>,
 }
 
 impl BuilderState {
@@ -96,6 +100,9 @@ impl BuilderState {
         }
         if self.one_shot_timeout == Some(Duration::ZERO) {
             return Err(Error::InvalidArgument("ClientBuilder: one_shot_timeout must be longer than zero".into()));
+        }
+        if self.connect_retry == Some(Duration::ZERO) {
+            return Err(Error::InvalidArgument("ClientBuilder: connect_retry_for must be longer than zero".into()));
         }
         let endpoint = self.endpoint()?;
         Ok(ClientConfig {
@@ -109,6 +116,7 @@ impl BuilderState {
             },
             rate_limiter: self.rate_limiter,
             one_shot_timeout: self.one_shot_timeout,
+            connect_retry: self.connect_retry,
         })
     }
 
@@ -235,6 +243,69 @@ pub mod sync_impl {
         /// ```
         pub fn reconnect_forever(mut self) -> Self {
             self.state.max_reconnect_attempts = None;
+            self
+        }
+
+        /// Retry the first connect while TWS turns it away as it did while
+        /// restarting, starting attempts for up to `budget`. Default: the
+        /// first error fails the connect.
+        ///
+        /// Live, a restarting paper TWS refused the port for 11 to 19 s, then
+        /// accepted one connection, sent notice 10141 ("Paper trading
+        /// disclaimer must first be accepted for API connection.") during the
+        /// handshake and reset it, then accepted the next attempt at most 15 s
+        /// later. No disclaimer dialog was shown. So these are retried:
+        ///
+        /// - a refused port. TWS that is not running, or whose API is
+        ///   disabled, refuses the port too, and the error is the same: those
+        ///   are retried for the whole budget as well;
+        /// - a connection reset during the handshake;
+        /// - any failure of an attempt that delivered notice 10141, whatever
+        ///   the close looks like.
+        ///
+        /// Only a paper account sends 10141, and a client cannot tell its two
+        /// forms apart. After two weekday restarts it cleared within 15 s. After
+        /// a weekend restart, TWS showed its disclaimer dialog and answered
+        /// every connection with 10141 and a reset for at least 19 minutes, as
+        /// it does until a person accepts the disclaimer; the attempts then
+        /// spend the whole budget. When the budget ends after any attempt
+        /// delivered a 10141, the error returned is that notice
+        /// ([`Error::Notice`] with code 10141), not the reset or end of file
+        /// that followed it: accept the disclaimer in TWS. A live account never
+        /// sends 10141, so there only a refused port and a reset are retried.
+        ///
+        /// Everything else fails at once: a handshake TWS closes
+        /// ([`Error::ConnectionRejected`], as for a host it does not trust), a
+        /// client id in use, a bad address. The run that showed the reset was
+        /// on macOS; on another platform the close may surface differently, and
+        /// without a 10141 such an attempt would fail at once. Attempts are
+        /// paced like the reconnect (1, 2, 3, 5 s ... up to 30 s apart); the
+        /// last wait is cut so the last attempt starts as `budget` ends. Each
+        /// attempt runs to its own limits (a startup reply waits up to 30 s), and
+        /// the last attempt's error is returned, or the 10141 as above.
+        /// `budget` must be longer than zero, or the connect fails with
+        /// [`Error::InvalidArgument`].
+        ///
+        /// How the close after a 10141 presents on Linux and Windows, how an
+        /// untrusted host and a disabled API present, and what a live account's
+        /// restart sends, are not yet probed; see `docs/block-issues.md`.
+        ///
+        /// # Examples
+        ///
+        /// ```no_run
+        /// # use ibapi::client::blocking::Client;
+        /// use std::time::Duration;
+        ///
+        /// let client = Client::builder()
+        ///     .address("127.0.0.1:4002")
+        ///     .client_id(100)
+        ///     .connect_retry_for(Duration::from_secs(60))
+        ///     .connect()
+        ///     .expect("TWS did not accept the connection within 60 s");
+        /// println!("connected, server version {}", client.server_version());
+        /// ```
+        pub fn connect_retry_for(mut self, budget: Duration) -> Self {
+            self.state.connect_retry = Some(budget);
             self
         }
 
@@ -551,6 +622,71 @@ pub mod async_impl {
         /// ```
         pub fn reconnect_forever(mut self) -> Self {
             self.state.max_reconnect_attempts = None;
+            self
+        }
+
+        /// Retry the first connect while TWS turns it away as it did while
+        /// restarting, starting attempts for up to `budget`. Default: the
+        /// first error fails the connect.
+        ///
+        /// Live, a restarting paper TWS refused the port for 11 to 19 s, then
+        /// accepted one connection, sent notice 10141 ("Paper trading
+        /// disclaimer must first be accepted for API connection.") during the
+        /// handshake and reset it, then accepted the next attempt at most 15 s
+        /// later. No disclaimer dialog was shown. So these are retried:
+        ///
+        /// - a refused port. TWS that is not running, or whose API is
+        ///   disabled, refuses the port too, and the error is the same: those
+        ///   are retried for the whole budget as well;
+        /// - a connection reset during the handshake;
+        /// - any failure of an attempt that delivered notice 10141, whatever
+        ///   the close looks like.
+        ///
+        /// Only a paper account sends 10141, and a client cannot tell its two
+        /// forms apart. After two weekday restarts it cleared within 15 s. After
+        /// a weekend restart, TWS showed its disclaimer dialog and answered
+        /// every connection with 10141 and a reset for at least 19 minutes, as
+        /// it does until a person accepts the disclaimer; the attempts then
+        /// spend the whole budget. When the budget ends after any attempt
+        /// delivered a 10141, the error returned is that notice
+        /// ([`Error::Notice`] with code 10141), not the reset or end of file
+        /// that followed it: accept the disclaimer in TWS. A live account never
+        /// sends 10141, so there only a refused port and a reset are retried.
+        ///
+        /// Everything else fails at once: a handshake TWS closes
+        /// ([`Error::ConnectionRejected`], as for a host it does not trust), a
+        /// client id in use, a bad address. The run that showed the reset was
+        /// on macOS; on another platform the close may surface differently, and
+        /// without a 10141 such an attempt would fail at once. Attempts are
+        /// paced like the reconnect (1, 2, 3, 5 s ... up to 30 s apart); the
+        /// last wait is cut so the last attempt starts as `budget` ends. Each
+        /// attempt runs to its own limits (a startup reply waits up to 30 s), and
+        /// the last attempt's error is returned, or the 10141 as above.
+        /// `budget` must be longer than zero, or the connect fails with
+        /// [`Error::InvalidArgument`].
+        ///
+        /// How the close after a 10141 presents on Linux and Windows, how an
+        /// untrusted host and a disabled API present, and what a live account's
+        /// restart sends, are not yet probed; see `docs/block-issues.md`.
+        ///
+        /// # Examples
+        ///
+        /// ```no_run
+        /// # async fn run() -> Result<(), ibapi::Error> {
+        /// use ibapi::Client;
+        /// use std::time::Duration;
+        ///
+        /// let client = Client::builder()
+        ///     .address("127.0.0.1:4002")
+        ///     .client_id(100)
+        ///     .connect_retry_for(Duration::from_secs(60))
+        ///     .connect()
+        ///     .await?;
+        /// println!("connected, server version {}", client.server_version());
+        /// # Ok(()) }
+        /// ```
+        pub fn connect_retry_for(mut self, budget: Duration) -> Self {
+            self.state.connect_retry = Some(budget);
             self
         }
 
