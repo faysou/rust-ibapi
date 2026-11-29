@@ -1301,3 +1301,7 @@ impl FillMatcher {
 #[cfg(test)]
 #[path = "fills_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "fills_table_tests.rs"]
+mod table_tests;

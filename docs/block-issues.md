@@ -229,3 +229,15 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
   ([cancel from a new connection](wire-facts/orders.md#cancel-from-a-new-connection-of-an-order-finished-on-an-earlier-one)).
   Also cancel a working order from another client id: 10147, as for a held order?
 - **When:** needs FX open.
+
+### Record corrected leg executions, a leg before its combo-level execution, and a combo-level report
+
+- **Rows:** fill matcher: a leg whose execution or report arrives before the combo-level execution,
+  a later revision of a leg execution (an id ending `.02`) with its report, a report for the
+  combo-level execution, and a report for a superseded revision (it logs a spec gap).
+- **Run on paper TWS:** run `orders_combo_fills` with `IBAPI_RAW_CAPTURE_DIR` set on combo orders
+  with partial fills, and modify a working combo order's quantity between fills. For each fill
+  record the order of the combo-level execution, the leg executions and their reports, whether
+  any execution id ends in a revision other than `.01`, and whether TWS sends a report for the
+  combo-level execution or for an earlier revision.
+- **When:** a trading day with a fill; CME futures combos trade almost around the clock.
