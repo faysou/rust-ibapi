@@ -25,6 +25,7 @@ const ALL_TIFS: &[(TimeInForce, &str)] = &[
     (TimeInForce::DayTillCanceled, "DTC"),
     (TimeInForce::Auction, "AUC"),
     (TimeInForce::GoodTillCrossing, "GTX"),
+    (TimeInForce::Minutes, "Minutes"),
 ];
 
 #[test]
@@ -394,6 +395,7 @@ fn all_tifs_covers_every_variant() {
             TimeInForce::DayTillCanceled => Some(6),
             TimeInForce::Auction => Some(7),
             TimeInForce::GoodTillCrossing => Some(8),
+            TimeInForce::Minutes => Some(9),
             // Unknown carries a raw string, so it has no place in a table of
             // modeled wire values; `time_in_force_preserves_unknown_wire_value`
             // covers it.
@@ -401,7 +403,7 @@ fn all_tifs_covers_every_variant() {
         }
     }
 
-    let mut seen = [false; 9];
+    let mut seen = [false; 10];
     for (variant, _) in ALL_TIFS {
         if let Some(index) = modeled_index(variant) {
             seen[index] = true;
@@ -705,5 +707,34 @@ fn completed_order_status_of_a_decoded_record() {
         };
         assert_eq!(data.order.order_id, 13, "{name}: order_id");
         assert_eq!(data.completed_order_status(), expected, "{name}");
+    }
+}
+
+#[test]
+fn utc_time_accessors_parse_only_the_utc_rendering() {
+    use time::macros::datetime;
+
+    let instant = Some(datetime!(2026-11-11 02:17:28 UTC));
+    let cases = [
+        ("20261111-02:17:28Z", instant),
+        ("20261111-02:17:28", instant),
+        ("20261110 20:17:28 US/Central", None),
+        ("20261111 02:17:28 Europe/London", None),
+        ("20261111-02:17:28 UTC", None),
+        ("20261311-02:17:28Z", None),
+        ("", None),
+    ];
+
+    for (text, expected) in cases {
+        let execution = Execution {
+            time: text.to_string(),
+            ..Execution::default()
+        };
+        let state = OrderState {
+            completed_time: text.to_string(),
+            ..OrderState::default()
+        };
+        assert_eq!(execution.time_utc(), expected, "Execution::time {text:?}");
+        assert_eq!(state.completed_time_utc(), expected, "OrderState::completed_time {text:?}");
     }
 }
