@@ -1260,3 +1260,146 @@ fn rows_cite_evidence() {
         spec_evidence::check(row.name, row.evidence);
     }
 }
+
+fn state_name(state: S) -> &'static str {
+    match state {
+        Unknown => "unknown",
+        ExecutionWaiting => "execution waiting",
+        ReportWaiting => "report waiting",
+        PartHeld => "part held",
+        PartReported => "part reported",
+        Unreported => "handed out, no report",
+        Reported => "handed out, reported",
+        Superseded => "superseded",
+    }
+}
+
+fn combo_name(combo: C) -> &'static str {
+    match combo {
+        C::None => "none",
+        C::Open => "open",
+        C::Closing => "closing",
+        C::Corrected => "corrected",
+    }
+}
+
+fn event_name(on: E) -> &'static str {
+    match on {
+        E::Execution => "execution",
+        E::ExecutionBare => "execution, no report expected",
+        E::Report => "report",
+        E::Expiry => "expiry",
+        E::BeforeExpiry => "before expiry",
+        E::PutBack => "put back",
+        E::ReplyExecution => "reply lists the execution",
+        E::ReplyReport => "reply lists the report",
+        E::ReplyBoth => "reply lists both",
+        E::Eviction => "eviction",
+        E::MissingPart => "missing part arrives",
+    }
+}
+
+fn out_name(out: Out) -> &'static str {
+    match out {
+        Nothing => "nothing returned",
+        Filled => "returns the fill with its report",
+        FillBare => "returns the fill without a commission",
+        ComboFill => "returns the combo fill",
+        Waiting => "`ReportMatch::Waiting`",
+        Paired => "`ReportMatch::Paired`",
+        PairedCombo => "`ReportMatch::Paired` with the combo fill",
+        ComboPending => "`ReportMatch::ComboPending`",
+        Late => "`ReportMatch::Late`",
+        Duplicate => "`ReportMatch::Duplicate`",
+        UnpairedExecutions => "in `Unpaired::executions`",
+        UnpairedReports => "in `Unpaired::reports`",
+        UnpairedFills => "in a combo fill of `Unpaired::fills`",
+        UnpairedFillsOther => "`Unpaired::fills` holds a combo fill without it",
+        TakenBack => "`put_back` returns `None`",
+        GivenBack => "`put_back` returns the execution",
+        ReplyFill => "in the reply's fills",
+        ReplyFillBare => "in the reply's fills without a commission",
+        ReplyComboFill => "in a combo fill of the reply's fills",
+    }
+}
+
+fn step_name(step: Step) -> String {
+    let who = |who| match who {
+        Id::Plain => "`e1`",
+        Id::Combo => "the combo-level execution",
+        Id::Leg => "the leg",
+        Id::Later => "a later revision of the leg",
+    };
+    match step {
+        Step::Announce => "announce the combo".to_string(),
+        Step::Execution(who_) => format!("execution of {}", who(who_)),
+        Step::Report(who_) => format!("report of {}", who(who_)),
+        Step::ExpireAll => "expire all".to_string(),
+    }
+}
+
+fn example_name(example: Example) -> String {
+    let subject = match example.subject {
+        Id::Plain => "`e1`",
+        Id::Combo => "the combo-level execution",
+        Id::Leg => "the leg",
+        Id::Later => "a later revision of the leg",
+    };
+    let mut parts: Vec<String> = example.steps.iter().map(|&step| step_name(step)).collect();
+    parts.push(format!("then {} for {subject}", event_name(example.on)));
+    parts.join("; ")
+}
+
+fn joined<T: Copy>(items: &[T], all: &[T], name: impl Fn(T) -> &'static str) -> String {
+    if items.len() == all.len() {
+        "any".to_string()
+    } else {
+        items.iter().map(|&item| name(item)).collect::<Vec<_>>().join("<br>")
+    }
+}
+
+fn render_rows() -> String {
+    let mut table = String::from(
+        "| Rule | State | Combo | Event | Next state | Result | Example | Evidence |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for row in ROWS {
+        let next = match row.next {
+            Same => "same",
+            To(next) => state_name(next),
+        };
+        let gap = if row.logs_gap { "; log a spec gap" } else { "" };
+        table += &format!(
+            "| {} | {} | {} | {} | {next} | {}{gap} | {} | {} |\n",
+            row.name,
+            joined(row.states, STATES, state_name),
+            joined(row.combos, COMBOS, combo_name),
+            joined(row.events, EVENTS, event_name),
+            out_name(row.out),
+            example_name(row.example),
+            spec_evidence::cell(row.evidence)
+        );
+    }
+    table
+}
+
+fn render_unreachable() -> String {
+    let mut table = format!(
+        "<details>\n<summary>The {} groups of cells no scenario reaches</summary>\n\n| State | Combo | Event | Why |\n| --- | --- | --- | --- |\n",
+        UNREACHABLE.len()
+    );
+    for (states, combos, events, why) in UNREACHABLE {
+        table += &format!(
+            "| {} | {} | {} | {why} |\n",
+            joined(states, STATES, state_name),
+            joined(combos, COMBOS, combo_name),
+            joined(events, EVENTS, event_name)
+        );
+    }
+    table + "\n</details>\n"
+}
+
+#[test]
+fn docs_mirror_the_table() {
+    spec_evidence::assert_mirrored("fill matcher", &render_rows());
+    spec_evidence::assert_mirrored("fill matcher unreachable", &render_unreachable());
+}
