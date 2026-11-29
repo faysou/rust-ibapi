@@ -724,9 +724,11 @@ for a previous day's fill.
 ### Reading what a frame means for an order
 
 A notice's code or a status does not always say what became of the order: a 201 rejects a new
-order and also refuses a change to a working one. `orders::order_meaning` reads a notice or an
-`OrderStatus` together with what the caller knows of the order, the last status TWS sent for it
-and the request of its own that TWS has not answered, and returns an `OrderMeaning`. It gives a
+order and also refuses a change to a working one. `orders::order_meaning` reads a notice, an
+`OrderStatus`, or a row of an order list (`OrderFrame::Listed`) together with what the caller knows
+of the order, the last status TWS sent for it and the request of its own that is still open, and
+returns an `OrderMeaning`. `OrderContext::pending` says when a request is open: a `Place` ends at
+the first status or notice, a `Cancel` at a terminal status, and a `Modify` only at a refusal. It gives a
 definite meaning only for the contexts a recording shows; otherwise it returns `Unsettled`, and
 the caller reads the order lists. `docs/state-machines.md` lists each frame with its meaning and
 the recording behind it.
