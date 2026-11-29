@@ -315,3 +315,14 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
   time from each echoed status to the notice. The longest delay shows how long a caller should
   keep `Modify` pending before it stops waiting.
 - **When:** needs US regular hours for the partly filled orders; the rest runs off-hours.
+
+### A 355 or 10242 under request id 0 for a new order
+
+- **Rows:** order frames: a 355 or 10242 names no order, and is read as the refusal of the one
+  modify a caller has pending. If TWS sends one for another request, the rule that attributes it is
+  wrong.
+- **Run on paper TWS:** accept a modify of a resting order and keep it pending, then place a new
+  order whose size breaks the market rule (below the minimum size increment of a stock, or a size
+  that is not a multiple of the lot), and record the notice and its request id. This settles which
+  request an id-0 notice belongs to.
+- **When:** a weekday is fine; a limit order far from the market rests at any time.

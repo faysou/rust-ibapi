@@ -750,8 +750,10 @@ match order_meaning(OrderFrame::Notice(&notice), &context) {
 ```
 
 The caller keeps `last_status`. A stale status gives a wrong meaning, and the function cannot check
-it. Pass a 1104 only for an order it names (`Notice::pending_order_ids`), and a 355 or 10242, which
-arrive under request id 0, for the order of the one modify that is pending.
+it. Pass a 1104 only for an order it names (`Notice::pending_order_ids`). A 355 or a 10242 arrives
+under request id 0 and names no order: pass it to an order only when the caller has exactly one
+request pending across all its orders and that request is a `Modify`; otherwise it cannot be
+attributed, so read the order lists.
 
 ### Concurrent Subscriptions
 ```rust

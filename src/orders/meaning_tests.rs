@@ -2298,7 +2298,7 @@ fn list_rows() -> Vec<ListRow> {
             &[COMPLETED_IDS, DELTA_NEUTRAL],
         ),
         list_row(
-            "completed: rejected by the system (one downstream observation)",
+            "completed: rejected by the system",
             COMPLETED,
             &[Cancelled],
             ZERO,
@@ -2337,7 +2337,7 @@ fn list_rows() -> Vec<ListRow> {
     for row in &mut rows {
         row.comp = match row.name {
             "completed: cancelled by the trader or the system" => &[Comp::Trader, Comp::System],
-            "completed: rejected by the system (one downstream observation)" => &[Comp::Rejected],
+            "completed: rejected by the system" => &[Comp::Rejected],
             _ => ANY_COMP,
         };
     }
@@ -2580,7 +2580,7 @@ fn list_examples() -> Vec<ListExample> {
             cancelled(false),
         ),
         (
-            "completed: rejected by the system (one downstream observation)",
+            "completed: rejected by the system",
             true,
             Cancelled,
             0.0,
@@ -2866,6 +2866,15 @@ fn a_new_order_refused_with_200_is_rejected_and_its_cancel_is_not_found() {
         (Seen::Notice(200, TEXT_200), Some(rejected(false))),
         (Seen::Send(OrderRequest::Cancel), None),
         (Seen::Notice(10147, TEXT_10147), Some(refused(CancelReply::NotFound))),
+    ]);
+}
+
+#[test]
+fn a_new_order_during_an_outage_is_awaiting_creation_and_then_rejected() {
+    walk(vec![
+        (Seen::Send(OrderRequest::Place), None),
+        (Seen::Notice(1104, TEXT_1104), Some(OrderMeaning::AwaitingCreation)),
+        (Seen::Notice(200, TEXT_200), Some(rejected(false))),
     ]);
 }
 

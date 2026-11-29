@@ -13,9 +13,10 @@ pub enum OrderFrame<'a> {
     /// A row of an open-orders or completed-orders reply.
     ///
     /// A row carries no `why_held`. TWS follows each open row with the order's `OrderStatus`, in the
-    /// same reply and when it lists the open orders at connect (`#open_orders-excludes-finished-orders`,
-    /// `#option-orders-acknowledged-late`, `#orders-during-an-internet-outage` in
-    /// `docs/wire-facts/orders.md`), and that status carries the `why_held`. Pass the status as a
+    /// same reply and when it lists the open orders at connect (`#overlapping-open-order-requests`
+    /// and `#auto_open_orders-draws-no-reply` in `docs/wire-facts/orders.md`: a reply of
+    /// `reqAllOpenOrders` drew an order, its status and an end marker, and at connect TWS sent the
+    /// resting order, its status and an `OpenOrderEnd`), and that status carries the `why_held`. Pass the status as a
     /// [`Status`](Self::Status) frame too. An open row alone, with no status known for the order,
     /// says the order is listed and not whether it is held, and is `Unsettled`. A completed row is
     /// final and needs no context.
@@ -57,8 +58,10 @@ pub struct OrderContext<'a> {
     ///   `ApiCancelled` or `Inactive` status arrives, the first notice after a `Filled` status
     ///   arrives, or the caller sends another request. An accepted modify draws no positive
     ///   answer, and a status that echoes it proves nothing: TWS refused modifies with a 201 after
-    ///   echoing statuses, and after `Filled`. Ending `Modify` early is safe: a late refusal then
-    ///   reads [`Unsettled`](OrderMeaning::Unsettled).
+    ///   echoing statuses, and after `Filled`. A caller may end `Modify` after a bounded wait of
+    ///   its choosing. Ending it early is safe: a late refusal then reads
+    ///   [`Unsettled`](OrderMeaning::Unsettled). The probe on the delay between a modify's echoed
+    ///   status and its refusal (`docs/block-issues.md`) will size that wait.
     /// - [`Cancel`](OrderRequest::Cancel): until a `Filled`, `Cancelled` or `ApiCancelled` status
     ///   arrives, a notice refuses it, or the caller sends another request. A notice that follows
     ///   the terminal status, such as a 202 or a 161, finds `None`.
@@ -130,8 +133,9 @@ pub enum OrderMeaning {
     Inactive,
     /// The frame is one the table knows, or a notice that proves nothing, and the context is
     /// not one where a recording shows what it means. Read the order lists. A caller that
-    /// already holds a terminal meaning keeps it: an `Unsettled` frame after `Filled`,
-    /// `Cancelled`, or `Rejected` does not reopen the order.
+    /// already holds a terminal meaning keeps it: an `Unsettled` frame, or an
+    /// [`Inactive`](Self::Inactive) status that follows a 201, after `Filled`, `Cancelled`, or
+    /// `Rejected` does not reopen the order.
     Unsettled,
     /// The order ended, and the row says no more: a completed-orders row whose status and text no
     /// row of the table reads. A completed row is final, so it is never `Unsettled`.
@@ -185,8 +189,9 @@ pub enum Hold {
 ///
 /// Pass a 1104 only for an order it names ([`Notice::pending_order_ids`]); the notice carries
 /// the ids in its text and nowhere else. A 355 and a 10242 arrive under request id 0 and name no
-/// order: pass them for the order of the one modify the caller has pending, and only when it has
-/// exactly one.
+/// order: pass one to an order only when the caller has exactly one request pending across all its
+/// orders and that request is a [`Modify`](OrderRequest::Modify). Otherwise the notice cannot be
+/// attributed to an order, and the caller reads the order lists.
 ///
 /// # Examples
 ///

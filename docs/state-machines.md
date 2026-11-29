@@ -416,7 +416,7 @@ and the evidence says which combinations the recordings show. Every other combin
 code or status is `Unsettled`: the caller reads the order lists, which costs one look-up, where a
 wrong definite meaning treats a live order as dead or a dead one as live. A caller that already
 holds a terminal meaning keeps it: an `Unsettled` frame after `Filled`, `Cancelled`, or `Rejected`
-does not reopen the order. A definite meaning for a combination no recording shows is its own row,
+does not reopen the order, and neither does an `Inactive` status that follows a 201. A definite meaning for a combination no recording shows is its own row,
 marked `ASSUMED` with a probe. A test runs every listed code and status, and a sample of other
 codes, against every last status and every pending request, and fails when a combination meets no
 row or more than one, or when the function returns another meaning than the row (tables in
@@ -441,7 +441,8 @@ one. A notice refuses a request when `order_meaning` answers it with `ModifyRefu
   with a 201 after echoing statuses
   ([Refused modifies leave the order working](wire-facts/orders.md#refused-modifies-leave-the-order-working)),
   and after `Filled` ([Modifying an order](wire-facts/orders.md#modifying-an-order)). A caller can
-  end `Modify` earlier: a late refusal then reads `Unsettled`. A status or row that a pending modify
+  end `Modify` after a bounded wait of its choosing: a late refusal then reads `Unsettled`. The probe
+  on the delay between a modify's echoed status and its refusal will size that wait. A status or row that a pending modify
   cannot change gets its meaning with `Modify` pending too, and each such row without a recording is
   marked `ASSUMED`.
 - `Cancel`: until a `Filled`, `Cancelled` or `ApiCancelled` status arrives, a notice refuses it, or the
@@ -464,6 +465,11 @@ the 1100, and `ApiCancelled` for an order cancelled before creation
   200 or created at the restore when placed after it
   ([Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104)). Pass the 1104 only
   for an order it names: the notice carries the ids in its text and nowhere else.
+- A 355 or a 10242 arrives under request id 0 and names no order. Pass it to an order only when the
+  caller has exactly one request pending across all its orders and that request is a `Modify`;
+  otherwise it cannot be attributed, and the caller reads the order lists. A modify can stay pending
+  for hours after TWS accepted it, so a 355 for a newly placed order would otherwise read as a
+  refusal of the old modify.
 
 **Texts**: three rows read the English text of a notice (the 202 reason, the 10148 state, and the
 `Warning:` line of a 399), and the 10363 row reads the name of the request. A text that nearly
@@ -561,18 +567,18 @@ A row of an open-orders or completed-orders reply carries the status, the quanti
 completed row, `completed_status` text. It carries no `why_held`.
 
 - **Open rows**: TWS follows each open row with the order's `OrderStatus`, in the same reply and when it
-  lists the open orders at connect ([Option orders acknowledged late](wire-facts/orders.md#option-orders-acknowledged-late),
-  [Orders during an internet outage](wire-facts/orders.md#orders-during-an-internet-outage)), and the
-  status carries the `why_held`. Pass that status to `order_meaning` too. A caller that reconnects
+  lists the open orders at connect ([Overlapping open-order requests](wire-facts/orders.md#overlapping-open-order-requests),
+  [`auto_open_orders` draws no reply](wire-facts/orders.md#auto_open_orders-draws-no-reply): a
+  `reqAllOpenOrders` reply drew an order, its status and an end marker, and at connect TWS sent the
+  resting order, its status and an `OpenOrderEnd`), and the status carries the `why_held`. Pass that status to `order_meaning` too. A caller that reconnects
   has no last status, and the status that follows the row meets the first-status rows of the status
   table. An open row alone, with no status known, says the order is listed and not whether it is
   held, so it is `Unsettled`. In the Its `why_held` column, the `why_held` of the last status.
 - **Completed rows**: a completed row is final, so the rows ignore the last status and the pending
   request, and a completed row no row reads is `Finished`, never `Unsettled`. A completed row cancelled
   by the trader or by the system, or rejected by the system, is read from its `completed_status`. The
-  rejection text has one recording, a single downstream observation of a crypto run, where the
-  `Inactive` status and then the `Cancelled` listing of a rejected order were seen
-  ([Crypto orders on PAXOS](wire-facts/orders.md#crypto-orders-on-paxos-time-in-force-and-cash-quantity)).
+  rejection text is recorded on this project's paper TWS for every order a 201 rejected, 21 of them
+  in a crypto run ([Crypto orders on PAXOS](wire-facts/orders.md#crypto-orders-on-paxos-time-in-force-and-cash-quantity)).
 - **Open `Inactive` row**: the 201 recording lists the order in one poll that the recording says may
   have shown frames pushed to the client rather than rows of a reply.
 
@@ -589,7 +595,7 @@ completed row, `completed_status` text. It carries no `why_held`.
 | open: Inactive, locate | open | `Inactive` | n/a | nothing | `Inactive` | `locate` | any | `Working { hold: Some(Locate) }` | ASSUMED: [A 404 and a locate hold on the short sale of a hard-to-borrow stock](block-issues.md#a-404-and-a-locate-hold-on-the-short-sale-of-a-hard-to-borrow-stock) |
 | completed: Filled | completed | `Filled` | any | something | any | any | any | `Filled` | [Completed order `totalQuantity` is the unfilled quantity](wire-facts/orders.md#completed-order-totalquantity-is-the-unfilled-quantity) |
 | completed: cancelled by the trader or the system | completed | `Cancelled` | `Cancelled by Trader`, starts `Cancelled by System:` | any | any | any | any | `Cancelled { discarded: false }` | [Completed order ids can be `0`](wire-facts/orders.md#completed-order-ids-can-be-0)<br>[`adjusted_order_type` and `delta_neutral_order_type` echo](wire-facts/orders.md#adjusted_order_type-and-delta_neutral_order_type-echo) |
-| completed: rejected by the system (one downstream observation) | completed | `Cancelled` | starts `Rejected by System:` | nothing | any | any | any | `Rejected { created: true }` | [Crypto orders on PAXOS: time in force and cash quantity](wire-facts/orders.md#crypto-orders-on-paxos-time-in-force-and-cash-quantity)<br>[Order rejected with 201: events and listings](wire-facts/orders.md#order-rejected-with-201-events-and-listings) |
+| completed: rejected by the system | completed | `Cancelled` | starts `Rejected by System:` | nothing | any | any | any | `Rejected { created: true }` | [Crypto orders on PAXOS: time in force and cash quantity](wire-facts/orders.md#crypto-orders-on-paxos-time-in-force-and-cash-quantity)<br>[Order rejected with 201: events and listings](wire-facts/orders.md#order-rejected-with-201-events-and-listings) |
 | completed: another row | completed | any | any | any | any | any | any | `Finished` | LIBRARY: a completed row is final; no row of the table reads how this one ended |
 | open: a status the crate does not model | open | `Unknown` | n/a | any | any | any | any | `Unmodeled` | LIBRARY: a status string this version of the crate does not model |
 | another open row | open | any | n/a | any | any | any | any | `Unsettled` | LIBRARY: no recording shows this combination, so it settles nothing; read the order lists |
