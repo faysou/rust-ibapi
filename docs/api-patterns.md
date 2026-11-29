@@ -721,6 +721,30 @@ executed each leg: the order's exchange for a combo routed to one exchange, the 
 (not `SMART`) for a `SMART` combo. Use it to identify the combo when the order echo is gone, as
 for a previous day's fill.
 
+### Reading what a notice means for an order
+
+A notice's code does not always say what became of the order: a 201 rejects a new order and also
+refuses a change to a working one. `orders::order_meaning` reads a notice together with what
+the caller knows of the order, the last status TWS sent for it and the request of its own that TWS
+has not answered, and returns an `OrderMeaning`. `docs/state-machines.md` lists each notice with
+its meaning and the recording behind it.
+
+```rust
+use ibapi::orders::{order_meaning, OrderContext, OrderFrame, OrderMeaning, OrderRequest};
+
+let context = OrderContext { last_status: last_status.as_ref(), pending: Some(OrderRequest::Modify) };
+match order_meaning(OrderFrame::Notice(&notice), &context) {
+    Some(OrderMeaning::ModifyRefused { .. }) => println!("TWS refused the change; the order is as it was"),
+    Some(OrderMeaning::Rejected { created }) => println!("TWS rejected the order (record at TWS: {created})"),
+    Some(OrderMeaning::Unsettled) => println!("read the order lists"),
+    Some(other) => println!("{other:?}"),
+    None => println!("not about an order"),
+}
+```
+
+The caller keeps `last_status`. A stale status gives a wrong meaning, and the function cannot check
+it. Pass a 1104 only for an order it names (`Notice::pending_order_ids`).
+
 ### Concurrent Subscriptions
 ```rust
 use std::sync::Arc;
