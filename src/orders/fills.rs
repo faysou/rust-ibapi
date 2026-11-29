@@ -183,6 +183,8 @@ pub struct Unpaired {
 
 /// What [`FillMatcher::push_report`] did with a commission report.
 ///
+/// Each result is a row of the "Fill matcher" table in `docs/state-machines.md`.
+///
 /// # Examples
 ///
 /// ```
@@ -389,6 +391,13 @@ fn fill_key(execution_id: &str) -> &str {
 ///
 /// It is plain data: no I/O, no tasks, the same from sync and async code. Each method that
 /// reads the clock has an `_at` twin that takes the time instead, for deterministic tests.
+///
+/// # State table
+///
+/// What the matcher does with one execution id, for each state it can be in and each event, is
+/// the "Fill matcher" table in `docs/state-machines.md`, with the evidence for each row. A test
+/// compares every row with the matcher. A report for a combo leg revision that a later revision
+/// superseded logs a warning that starts with `spec gap:`.
 ///
 /// # Examples
 ///
