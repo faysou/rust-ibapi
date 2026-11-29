@@ -1485,3 +1485,113 @@ fn rows_cite_evidence() {
         spec_evidence::check(sequence.name, sequence.evidence);
     }
 }
+
+fn event_name(on: E) -> &'static str {
+    match on {
+        E::Execution => "execution",
+        E::ExecutionBare => "execution, no report expected",
+        E::Report => "report",
+        E::Expiry => "expiry",
+        E::BeforeExpiry => "before expiry",
+        E::PutBack => "put back",
+        E::ReplyExecution => "reply lists the execution",
+        E::ReplyReport => "reply lists the report",
+        E::ReplyBoth => "reply lists both",
+        E::PendingReport => "pending report",
+        E::ReplyPending => "reply lists a pending report",
+        E::ReplyExecutionPending => "reply lists the execution and a pending report",
+        E::Eviction => "eviction",
+    }
+}
+
+fn step_name(step: Step) -> &'static str {
+    match step {
+        Step::Execution => "execution of `e1`",
+        Step::Report => "report of `e1`",
+        Step::Expire => "expiry",
+    }
+}
+
+fn example_name(example: Example) -> String {
+    let mut parts: Vec<String> = example.steps.iter().map(|&step| step_name(step).to_string()).collect();
+    parts.push(format!("then {} of `e1`", event_name(example.on)));
+    parts.join("; ")
+}
+
+fn joined<T: Copy>(items: &[T], name: impl Fn(T) -> &'static str) -> String {
+    items.iter().map(|&item| name(item)).collect::<Vec<_>>().join("<br>")
+}
+
+fn render_rows() -> String {
+    let mut table =
+        String::from("| Rule | State | Event | Next state | Result | Example | Evidence |\n| --- | --- | --- | --- | --- | --- | --- |\n");
+    for row in ROWS {
+        let next = match row.next {
+            Same => "same",
+            To(next) => state_name(next),
+        };
+        table += &format!(
+            "| {} | {} | {} | {next} | {} | {} | {} |\n",
+            row.name,
+            joined(row.states, state_name),
+            joined(row.events, event_name),
+            row.result,
+            example_name(row.example),
+            spec_evidence::cell(row.evidence)
+        );
+    }
+    table
+}
+
+fn arrival_name(arrival: Arrival) -> String {
+    match arrival {
+        Arrival::Execution(id) => format!("{} execution", id.name()),
+        Arrival::ExecutionBare(id) => format!("{} execution, no report expected", id.name()),
+        Arrival::Report(id) => format!("{} report", id.name()),
+        Arrival::Pending(id) => format!("{} pending report", id.name()),
+        Arrival::Expire => "expiry".to_string(),
+        Arrival::PutBack(id) => format!("put back {}", id.name()),
+        Arrival::Reply(items) => {
+            let items: Vec<String> = items
+                .iter()
+                .map(|item| match *item {
+                    Item::Execution(id) => format!("{} execution", id.name()),
+                    Item::Report(id) => format!("{} report", id.name()),
+                    Item::Pending(id) => format!("{} pending report", id.name()),
+                })
+                .collect();
+            format!("reply with {}", items.join(", "))
+        }
+    }
+}
+
+fn numbered(items: impl Iterator<Item = String>) -> String {
+    items
+        .enumerate()
+        .map(|(index, item)| format!("{}. {item}", index + 1))
+        .collect::<Vec<_>>()
+        .join("<br>")
+}
+
+fn render_sequences() -> String {
+    let mut table =
+        String::from("| Rule | Combo | Arrivals | Each arrival returns | Afterwards | Evidence |\n| --- | --- | --- | --- | --- | --- |\n");
+    for sequence in SEQUENCES {
+        table += &format!(
+            "| {} | {} | {} | {} | {} | {} |\n",
+            sequence.name,
+            if sequence.announced { "announced" } else { "not announced" },
+            numbered(sequence.arrivals.iter().map(|&arrival| arrival_name(arrival))),
+            numbered(sequence.results.iter().map(|result| result.to_string())),
+            sequence.after.replace("; ", "<br>"),
+            spec_evidence::cell(sequence.evidence)
+        );
+    }
+    table
+}
+
+#[test]
+fn docs_mirror_the_tables() {
+    spec_evidence::assert_mirrored("fill matcher, one execution", &render_rows());
+    spec_evidence::assert_mirrored("fill matcher, combo", &render_sequences());
+}
