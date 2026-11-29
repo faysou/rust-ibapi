@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{CommissionAndFeesReport, ExecutionData, Executions};
+use crate::common::state_machine::warn_spec_gap;
 use crate::contracts::{ComboLeg, LegAction, SecurityType};
 
 /// An execution with its commission report, joined by `execution_id`; for a combo, the
@@ -216,8 +217,8 @@ pub enum ReportMatch {
     /// remembers that it has now seen a report for the execution.
     Late(CommissionAndFeesReport),
     /// A report for an execution that already has one: paired, or answered as `Late` before.
-    /// Also a report for a superseded combo leg revision or a second copy of a waiting
-    /// report. The matcher does not keep it.
+    /// Also a report for a superseded combo leg revision (which logs a spec gap) or a second
+    /// copy of a waiting report. The matcher does not keep it.
     Duplicate(CommissionAndFeesReport),
 }
 
@@ -783,9 +784,13 @@ impl FillMatcher {
             return ReportMatch::ComboPending;
         }
         if let Some((_, handout)) = self.handouts.get_mut(&report.execution_id) {
-            if let Handout::Unreported { .. } = handout {
-                *handout = Handout::Reported;
-                return ReportMatch::Late(report);
+            match handout {
+                Handout::Unreported { .. } => {
+                    *handout = Handout::Reported;
+                    return ReportMatch::Late(report);
+                }
+                Handout::Reported => {}
+                Handout::Superseded => warn_spec_gap("fill matcher", &"superseded", &"report"),
             }
             return ReportMatch::Duplicate(report);
         }
