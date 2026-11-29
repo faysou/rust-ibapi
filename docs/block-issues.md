@@ -294,3 +294,24 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
   orders at the restore and sent `PreSubmitted`; the log shows no `ApiPending` before it
   ([Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104)).
 - **When:** needs an outage; a weekend is fine.
+
+### Statuses and listed rows of an order with an accepted modify
+
+- **Rows:** order frames: a status or an open-orders row that arrives while a modify is still
+  pending, after TWS accepted it: `PreSubmitted` with `trigger` after a status, `PendingCancel`,
+  `Filled` or `Cancelled` after `PendingCancel`, and an open row. TWS answers an accepted modify
+  with no notice, so the caller's `Modify` stays pending until a status or the caller ends it.
+- **Run on paper TWS:** modify the price of a resting order and of a trigger-held trailing order,
+  keep each order, and record every status and the open-orders reply that follows. Then cancel one
+  order, and fill another, with its modify still pending, and record the statuses.
+- **When:** needs US regular hours to fill; the rest runs off-hours.
+
+### The delay between a modify's echoed status and its refusal
+
+- **Rows:** order frames: a 201 or 321 for a modify of a working order. Recorded refusals came
+  within a few milliseconds of the echoed status, and one after `Filled`.
+- **Run on paper TWS:** send modifies that TWS refuses (an off-tick price, a size below the filled
+  quantity, a margin the account cannot meet) for resting and partly filled orders, and record the
+  time from each echoed status to the notice. The longest delay shows how long a caller should
+  keep `Modify` pending before it stops waiting.
+- **When:** needs US regular hours for the partly filled orders; the rest runs off-hours.

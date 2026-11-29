@@ -12,6 +12,14 @@ pub enum OrderFrame<'a> {
     Status(&'a OrderStatus),
     /// A row of an open-orders or completed-orders reply.
     ///
+    /// A row carries no `why_held`. TWS follows each open row with the order's `OrderStatus`, in the
+    /// same reply and when it lists the open orders at connect (`#open_orders-excludes-finished-orders`,
+    /// `#option-orders-acknowledged-late`, `#orders-during-an-internet-outage` in
+    /// `docs/wire-facts/orders.md`), and that status carries the `why_held`. Pass the status as a
+    /// [`Status`](Self::Status) frame too. An open row alone, with no status known for the order,
+    /// says the order is listed and not whether it is held, and is `Unsettled`. A completed row is
+    /// final and needs no context.
+    ///
     /// A held order (`transmit` false) is in no list. The function cannot read an absence: what
     /// a missing order means depends on when the caller read the lists, and the caller decides.
     Listed {
@@ -25,9 +33,9 @@ pub enum OrderFrame<'a> {
 /// What the caller knows of an order when a frame about it arrives, for [`order_meaning`].
 ///
 /// The same frame can mean different things for different orders. A 201 after an
-/// [`Inactive`](OrderStatusKind::Inactive) status rejects the order. A 201 after a working status
-/// rejects only a change to it, and the order goes on working. The last status TWS sent for the
-/// order and the request the caller has not seen answered tell the two apart.
+/// [`Inactive`](OrderStatusKind::Inactive) status rejects the order. A 201 after a working status,
+/// while a modify is pending, rejects only that change, and the order goes on working. The last
+/// status TWS sent for the order and the request that is still open tell the two apart.
 ///
 /// Both fields are the caller's to keep. A stale `last_status` gives a wrong meaning, and the
 /// function cannot check it. A caller that keeps `pending` by the rules on the field is in the
@@ -36,18 +44,24 @@ pub enum OrderFrame<'a> {
 pub struct OrderContext<'a> {
     /// The last status TWS sent for the order before this frame, or `None` when TWS sent none.
     pub last_status: Option<&'a OrderStatus>,
-    /// The caller's own request for the order that is still open, or `None`. If several are
-    /// open, pass the one sent last. A request is open from the moment the caller sends it:
+    /// The caller's own request for the order that is still open, or `None`. An order has one
+    /// pending slot: a request the caller sends replaces an open one. A notice refuses a request
+    /// when `order_meaning` answers it with [`ModifyRefused`](OrderMeaning::ModifyRefused) or
+    /// [`CancelRefused`](OrderMeaning::CancelRefused). A request is open from the moment the
+    /// caller sends it:
     ///
     /// - [`Place`](OrderRequest::Place): until the first status for the order, or the first
     ///   notice for it, arrives. Either one ends it, so a status that follows a notice finds
     ///   `None`.
-    /// - [`Modify`](OrderRequest::Modify): until a notice refuses the change, or the caller stops
-    ///   waiting for one. A status that echoes the change does not end it: TWS refused modifies
-    ///   with a 201 after echoing statuses, and after `Filled`.
+    /// - [`Modify`](OrderRequest::Modify): until a notice refuses it, a `Cancelled`,
+    ///   `ApiCancelled` or `Inactive` status arrives, the first notice after a `Filled` status
+    ///   arrives, or the caller sends another request. An accepted modify draws no positive
+    ///   answer, and a status that echoes it proves nothing: TWS refused modifies with a 201 after
+    ///   echoing statuses, and after `Filled`. Ending `Modify` early is safe: a late refusal then
+    ///   reads [`Unsettled`](OrderMeaning::Unsettled).
     /// - [`Cancel`](OrderRequest::Cancel): until a `Filled`, `Cancelled` or `ApiCancelled` status
-    ///   arrives, or a notice refuses the cancel. A notice that follows the terminal status, such
-    ///   as a 202 or a 161, finds `None`.
+    ///   arrives, a notice refuses it, or the caller sends another request. A notice that follows
+    ///   the terminal status, such as a 202 or a 161, finds `None`.
     pub pending: Option<OrderRequest>,
 }
 
@@ -119,6 +133,9 @@ pub enum OrderMeaning {
     /// already holds a terminal meaning keeps it: an `Unsettled` frame after `Filled`,
     /// `Cancelled`, or `Rejected` does not reopen the order.
     Unsettled,
+    /// The order ended, and the row says no more: a completed-orders row whose status and text no
+    /// row of the table reads. A completed row is final, so it is never `Unsettled`.
+    Finished,
     /// An `OrderStatus` with a status string this version of the crate does not model
     /// ([`OrderStatusKind::Unknown`]).
     Unmodeled,
@@ -154,7 +171,7 @@ pub enum Hold {
 ///   list. A status or a listed row always gets `Some`.
 /// - **`Unsettled`**: a code or status the table lists, in a context no recording shows, or a
 ///   notice that proves nothing about an order, such as an unlisted code of the order-rejection
-///   range. The caller reads the order lists.
+///   range. The caller reads the order lists. A completed row is never `Unsettled`.
 /// - **`Advisory`**: TWS goes on with the order: a 399 with a `Warning:` line or a 10349 in the
 ///   contexts the table shows, and a 2109. It changes nothing about the order's state.
 ///
@@ -237,10 +254,14 @@ fn notice_meaning(notice: &Notice, context: &OrderContext<'_>) -> Option<OrderMe
 
     let meaning = match notice.code {
         ORDER_CREATION_PENDING_CODE => when(
-            first_place || (last == Some(&OrderStatusKind::ApiPending) && pending.is_none()),
+            (last.is_none() && (pending == Some(OrderRequest::Place) || pending.is_none()))
+                || (last == Some(&OrderStatusKind::ApiPending) && pending.is_none()),
             OrderMeaning::AwaitingCreation,
         ),
-        200 => when(last.is_none() && pending.is_none(), OrderMeaning::Rejected { created: false }),
+        200 => when(
+            last.is_none() && (pending == Some(OrderRequest::Place) || pending.is_none()),
+            OrderMeaning::Rejected { created: false },
+        ),
         110 | 10244 | 10317 => when(first_place, OrderMeaning::Rejected { created: false }),
         103 => match (last, pending) {
             (None, Some(OrderRequest::Place)) => OrderMeaning::Rejected { created: false },
@@ -359,7 +380,7 @@ fn status_meaning(status: &OrderStatus, context: &OrderContext<'_>) -> OrderMean
                 OrderMeaning::Working { hold: None },
             ),
             "trigger" if status.status == OrderStatusKind::PreSubmitted => when(
-                !filled && ((none && (place || nothing)) || (working && nothing)),
+                !filled && ((none && (place || nothing)) || (working && (nothing || modify))),
                 OrderMeaning::Working { hold: Some(Hold::Trigger) },
             ),
             "child" if status.status == OrderStatusKind::PreSubmitted => {
@@ -368,15 +389,15 @@ fn status_meaning(status: &OrderStatus, context: &OrderContext<'_>) -> OrderMean
             _ => OrderMeaning::Unsettled,
         },
         OrderStatusKind::PendingCancel => when(
-            held.is_empty() && ((working && (cancel || nothing)) || (none && cancel)),
+            held.is_empty() && ((working && (cancel || nothing || modify)) || (none && cancel)),
             OrderMeaning::CancelInFlight,
         ),
         OrderStatusKind::Filled => when(
-            held.is_empty() && filled && ((working && (nothing || modify)) || (pending_cancel && (nothing || cancel))),
+            held.is_empty() && filled && ((working && (nothing || modify)) || (pending_cancel && (nothing || cancel || modify))),
             OrderMeaning::Filled,
         ),
         OrderStatusKind::Cancelled => when(
-            held.is_empty() && ((working && cancel) || (pending_cancel && (cancel || nothing))),
+            held.is_empty() && ((working && cancel) || (pending_cancel && (cancel || nothing || modify))),
             OrderMeaning::Cancelled { discarded: false },
         ),
         OrderStatusKind::ApiCancelled => when(
@@ -384,7 +405,7 @@ fn status_meaning(status: &OrderStatus, context: &OrderContext<'_>) -> OrderMean
             OrderMeaning::Cancelled { discarded: false },
         ),
         OrderStatusKind::Inactive => match held {
-            "" => when(!filled && ((none && place) || (working && nothing)), OrderMeaning::Inactive),
+            "" => when(!filled && ((none && (place || nothing)) || (working && nothing)), OrderMeaning::Inactive),
             "locate" => when(
                 !filled && (matches!(last, None | Some(OrderStatusKind::ApiPending)) || working),
                 OrderMeaning::Working { hold: Some(Hold::Locate) },
@@ -404,29 +425,23 @@ fn listed_meaning(data: &OrderData, completed: bool, context: &OrderContext<'_>)
     let text = data.order_state.completed_status.as_str();
     let quiet = last_held.is_none_or(str::is_empty);
 
-    if let OrderStatusKind::Unknown(_) = status {
-        return OrderMeaning::Unmodeled;
-    }
     if completed {
         return match status {
-            OrderStatusKind::Filled => when(
-                quiet && filled && matches!(last, None | Some(OrderStatusKind::Filled)) && pending.is_none(),
-                OrderMeaning::Filled,
-            ),
-            OrderStatusKind::Cancelled if text == "Cancelled by Trader" => when(
-                quiet && matches!(last, None | Some(OrderStatusKind::Cancelled)) && pending.is_none(),
-                OrderMeaning::Cancelled { discarded: false },
-            ),
-            OrderStatusKind::Cancelled if text.starts_with("Rejected by System:") => when(
-                quiet && !filled && matches!(last, None | Some(OrderStatusKind::Inactive)) && pending.is_none(),
-                OrderMeaning::Rejected { created: true },
-            ),
-            _ => OrderMeaning::Unsettled,
+            OrderStatusKind::Filled if filled => OrderMeaning::Filled,
+            OrderStatusKind::Cancelled if text == "Cancelled by Trader" || text.starts_with("Cancelled by System:") => {
+                OrderMeaning::Cancelled { discarded: false }
+            }
+            OrderStatusKind::Cancelled if !filled && text.starts_with("Rejected by System:") => OrderMeaning::Rejected { created: true },
+            _ => OrderMeaning::Finished,
         };
+    }
+    if let OrderStatusKind::Unknown(_) = status {
+        return OrderMeaning::Unmodeled;
     }
     if filled {
         return OrderMeaning::Unsettled;
     }
+    let changing = matches!(pending, None | Some(OrderRequest::Modify));
     match status {
         OrderStatusKind::PendingSubmit => when(
             last.is_none() && pending == Some(OrderRequest::Place),
@@ -434,13 +449,13 @@ fn listed_meaning(data: &OrderData, completed: bool, context: &OrderContext<'_>)
                 hold: Some(Hold::Unacknowledged),
             },
         ),
-        OrderStatusKind::PreSubmitted | OrderStatusKind::Submitted if is_working(last) && pending.is_none() => match last_held {
+        OrderStatusKind::PreSubmitted | OrderStatusKind::Submitted if is_working(last) && changing => match last_held {
             Some("") => OrderMeaning::Working { hold: None },
             Some("trigger") if status == &OrderStatusKind::PreSubmitted => OrderMeaning::Working { hold: Some(Hold::Trigger) },
             _ => OrderMeaning::Unsettled,
         },
         OrderStatusKind::PendingCancel => when(
-            quiet && (last.is_none() || is_working(last)) && pending == Some(OrderRequest::Cancel),
+            quiet && (last.is_none() || is_working(last)) && matches!(pending, Some(OrderRequest::Cancel | OrderRequest::Modify)),
             OrderMeaning::CancelInFlight,
         ),
         OrderStatusKind::Inactive if last == Some(&OrderStatusKind::Inactive) => match last_held {

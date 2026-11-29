@@ -420,22 +420,32 @@ does not reopen the order. A definite meaning for a combination no recording sho
 marked `ASSUMED` with a probe. A test runs every listed code and status, and a sample of other
 codes, against every last status and every pending request, and fails when a combination meets no
 row or more than one, or when the function returns another meaning than the row (tables in
-`meaning_tests.rs`). An example of each row is tested, and tests walk the recorded sequences of
-frames for a plain fill, a rejection, a cancel, a discarded held order, and a refused modify. A row
-that rests on no recording and cannot be forced, the 201 for a working order with nothing pending
-and the 135, logs `spec gap: order frames` when it meets a frame, so a log shows the next recording.
+`meaning_tests.rs`). An example of each row is tested, and tests walk sequences of frames for a
+plain fill, a rejection, a warning before the first status, a refused new order, a cancel, a
+discarded held order, a refused and an accepted modify, a modify replaced by a cancel, a
+reconnecting caller, and an exercise. They keep the context with a caller that follows the rules
+below; one of them, a 201 before the `Inactive` status, walks an order of arrival no recording
+shows. A row that rests on no recording and cannot be forced, the 201 for a working order with
+nothing pending and the 135, logs `spec gap: order frames` when it meets a frame, so a log shows
+the next recording.
 
-**Pending request**: a request is open from the moment the caller sends it, and the rows list the
-contexts of a caller that keeps it by these rules.
+**Pending request**: an order has one pending slot, and a request the caller sends replaces the open
+one. A notice refuses a request when `order_meaning` answers it with `ModifyRefused` or
+`CancelRefused`. A request is open from the moment the caller sends it.
 
 - `Place` (a new order, or an exercise): until the first status for the order, or the first notice
   for it, arrives. A status that follows a notice finds nothing pending.
-- `Modify`: until a notice refuses the change, or the caller stops waiting for one. A status that
-  echoes the change does not end it: TWS refused modifies with a 201 after echoing statuses
+- `Modify`: until a notice refuses it, a `Cancelled`, `ApiCancelled` or `Inactive` status arrives,
+  the first notice after a `Filled` status arrives, or the caller sends another request. An accepted
+  modify draws no positive answer, and a status that echoes it proves nothing: TWS refused modifies
+  with a 201 after echoing statuses
   ([Refused modifies leave the order working](wire-facts/orders.md#refused-modifies-leave-the-order-working)),
-  and after `Filled` ([Modifying an order](wire-facts/orders.md#modifying-an-order)).
-- `Cancel`: until a `Filled`, `Cancelled` or `ApiCancelled` status arrives, or a notice refuses the
-  cancel. A 202 or a 161 that follows the terminal status finds nothing pending.
+  and after `Filled` ([Modifying an order](wire-facts/orders.md#modifying-an-order)). A caller can
+  end `Modify` earlier: a late refusal then reads `Unsettled`. A status or row that a pending modify
+  cannot change gets its meaning with `Modify` pending too, and each such row without a recording is
+  marked `ASSUMED`.
+- `Cancel`: until a `Filled`, `Cancelled` or `ApiCancelled` status arrives, a notice refuses it, or the
+  caller sends another request. A 202 or a 161 that follows the terminal status finds nothing pending.
 
 In the Last status column, working means `PendingSubmit`, `PreSubmitted`, or `Submitted`.
 
@@ -467,9 +477,9 @@ Gateway recording too. A TWS set to another language is not probed.
 
 | Row | Notice | Text | Last status | Pending | Meaning | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1104 before any status | 1104 | any | none | `Place` | `AwaitingCreation` | [Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104) |
+| 1104 before any status | 1104 | any | none | none, `Place` | `AwaitingCreation` | [Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104) |
 | 1104 after ApiPending | 1104 | any | `ApiPending` | none | `AwaitingCreation` | [Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104) |
-| 200 before creation | 200 | any | none | none | `Rejected { created: false }` | [Orders during an internet outage](wire-facts/orders.md#orders-during-an-internet-outage)<br>[Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104) |
+| 200 before creation | 200 | any | none | none, `Place` | `Rejected { created: false }` | [Modify and directed routing refusals](wire-facts/orders.md#modify-and-directed-routing-refusals)<br>[Orders during an internet outage](wire-facts/orders.md#orders-during-an-internet-outage)<br>[Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104) |
 | refused at entry | 110, 10244, 10317 | any | none | `Place` | `Rejected { created: false }` | [Order rejections outside the 200-399 band](wire-facts/orders.md#order-rejections-outside-the-200-399-band) |
 | duplicate id on a new order | 103 | any | none | `Place` | `Rejected { created: false }` | [Order rejections outside the 200-399 band](wire-facts/orders.md#order-rejections-outside-the-200-399-band) |
 | duplicate id on a change | 103 | any | none | `Modify` | `ModifyRefused { finished: false }` | [Modifying an order](wire-facts/orders.md#modifying-an-order) |
@@ -526,15 +536,19 @@ and TWS cancels the rest of an order sized in cash.
 | PreSubmitted or Submitted after ApiPending | `PreSubmitted`, `Submitted` | empty | nothing | `ApiPending` | none | `Working { hold: None }` | [Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104)<br>ASSUMED: [A status after ApiPending for an order created at the restore of an outage](block-issues.md#a-status-after-apipending-for-an-order-created-at-the-restore-of-an-outage) |
 | PreSubmitted, trigger, first status | `PreSubmitted` | `trigger` | nothing | none | none, `Place` | `Working { hold: Some(Trigger) }` | [`why_held` values](wire-facts/orders.md#why_held-values) |
 | PreSubmitted, trigger, after a status | `PreSubmitted` | `trigger` | nothing | working | none | `Working { hold: Some(Trigger) }` | [`why_held` values](wire-facts/orders.md#why_held-values) |
+| PreSubmitted, trigger, change pending | `PreSubmitted` | `trigger` | nothing | working | `Modify` | `Working { hold: Some(Trigger) }` | ASSUMED: [Statuses and listed rows of an order with an accepted modify](block-issues.md#statuses-and-listed-rows-of-an-order-with-an-accepted-modify) |
 | PreSubmitted, child | `PreSubmitted` | `child` | nothing | none | `Place` | `Working { hold: Some(Child) }` | [Bracket child quantity follows the parent](wire-facts/orders.md#bracket-child-quantity-follows-the-parent) |
 | PendingCancel after a status | `PendingCancel` | empty | any | working | none, `Cancel` | `CancelInFlight` | [Cancel replies, and a cancel that races a fill](wire-facts/orders.md#cancel-replies-and-a-cancel-that-races-a-fill)<br>[Option orders acknowledged late](wire-facts/orders.md#option-orders-acknowledged-late)<br>[Cash quantity](wire-facts/orders.md#cash-quantity)<br>[OCA groups](wire-facts/orders.md#oca-groups) |
+| PendingCancel after a status, change pending | `PendingCancel` | empty | any | working | `Modify` | `CancelInFlight` | ASSUMED: [Statuses and listed rows of an order with an accepted modify](block-issues.md#statuses-and-listed-rows-of-an-order-with-an-accepted-modify) |
 | PendingCancel, first status | `PendingCancel` | empty | any | none | `Cancel` | `CancelInFlight` | [Cancel replies, and a cancel that races a fill](wire-facts/orders.md#cancel-replies-and-a-cancel-that-races-a-fill) |
-| Filled from working | `Filled` | empty | something | working | none, `Modify` | `Filled` | [Modifying an order](wire-facts/orders.md#modifying-an-order)<br>[Completed order `totalQuantity` is the unfilled quantity](wire-facts/orders.md#completed-order-totalquantity-is-the-unfilled-quantity)<br>[Cash quantity](wire-facts/orders.md#cash-quantity) |
+| Filled from working | `Filled` | empty | something | working | none, `Modify` | `Filled` | [Modifying an order](wire-facts/orders.md#modifying-an-order)<br>[`exercise_options` replies](wire-facts/orders.md#exercise_options-replies)<br>[Commission report timing and values](wire-facts/orders.md#commission-report-timing-and-values)<br>[Completed order `totalQuantity` is the unfilled quantity](wire-facts/orders.md#completed-order-totalquantity-is-the-unfilled-quantity)<br>[Cash quantity](wire-facts/orders.md#cash-quantity) |
 | Filled from PendingCancel | `Filled` | empty | something | `PendingCancel` | none, `Cancel` | `Filled` | [Cancel replies, and a cancel that races a fill](wire-facts/orders.md#cancel-replies-and-a-cancel-that-races-a-fill)<br>[Cash quantity](wire-facts/orders.md#cash-quantity) |
+| Filled from PendingCancel, change pending | `Filled` | empty | something | `PendingCancel` | `Modify` | `Filled` | ASSUMED: [Statuses and listed rows of an order with an accepted modify](block-issues.md#statuses-and-listed-rows-of-an-order-with-an-accepted-modify) |
 | Cancelled from working | `Cancelled` | empty | any | working | `Cancel` | `Cancelled { discarded: false }` | [Cancel replies, and a cancel that races a fill](wire-facts/orders.md#cancel-replies-and-a-cancel-that-races-a-fill)<br>[Modifying an order](wire-facts/orders.md#modifying-an-order) |
 | Cancelled from PendingCancel | `Cancelled` | empty | any | `PendingCancel` | none, `Cancel` | `Cancelled { discarded: false }` | [Option orders acknowledged late](wire-facts/orders.md#option-orders-acknowledged-late)<br>[OCA groups](wire-facts/orders.md#oca-groups) |
+| Cancelled from PendingCancel, change pending | `Cancelled` | empty | any | `PendingCancel` | `Modify` | `Cancelled { discarded: false }` | ASSUMED: [Statuses and listed rows of an order with an accepted modify](block-issues.md#statuses-and-listed-rows-of-an-order-with-an-accepted-modify) |
 | ApiCancelled | `ApiCancelled` | empty | nothing | none, `ApiPending` | `Cancel` | `Cancelled { discarded: false }` | [Orders during an internet outage](wire-facts/orders.md#orders-during-an-internet-outage)<br>[Modifying an order](wire-facts/orders.md#modifying-an-order) |
-| Inactive, first status | `Inactive` | empty | nothing | none | `Place` | `Inactive` | [Order rejected with 201: events and listings](wire-facts/orders.md#order-rejected-with-201-events-and-listings)<br>[OCA groups](wire-facts/orders.md#oca-groups) |
+| Inactive, first status | `Inactive` | empty | nothing | none | none, `Place` | `Inactive` | [Order rejected with 201: events and listings](wire-facts/orders.md#order-rejected-with-201-events-and-listings)<br>[OCA groups](wire-facts/orders.md#oca-groups)<br>[`exercise_options` replies](wire-facts/orders.md#exercise_options-replies) |
 | Inactive after a status | `Inactive` | empty | nothing | working | none | `Inactive` | [Order rejected with 201: events and listings](wire-facts/orders.md#order-rejected-with-201-events-and-listings) |
 | Inactive, locate | `Inactive` | `locate` | nothing | none, `ApiPending`, working | any | `Working { hold: Some(Locate) }` | ASSUMED: [A 404 and a locate hold on the short sale of a hard-to-borrow stock](block-issues.md#a-404-and-a-locate-hold-on-the-short-sale-of-a-hard-to-borrow-stock) |
 | Inactive after a refused modify | `Inactive` | empty | any | working | `Modify` | `Unsettled` | ASSUMED: [An Inactive status after a refused modify of a working order](block-issues.md#an-inactive-status-after-a-refused-modify-of-a-working-order) |
@@ -544,20 +558,38 @@ and TWS cancels the rest of an order sized in cash.
 ### Listed rows
 
 A row of an open-orders or completed-orders reply carries the status, the quantity filled, and, on a
-completed row, `completed_status` text. It carries no `why_held`: the hold of an open row comes from
-the `why_held` of the last status the caller saw, so a listed working row with no last status is
-`Unsettled`. In the Its `why_held` column, the `why_held` of that last status.
+completed row, `completed_status` text. It carries no `why_held`.
+
+- **Open rows**: TWS follows each open row with the order's `OrderStatus`, in the same reply and when it
+  lists the open orders at connect ([Option orders acknowledged late](wire-facts/orders.md#option-orders-acknowledged-late),
+  [Orders during an internet outage](wire-facts/orders.md#orders-during-an-internet-outage)), and the
+  status carries the `why_held`. Pass that status to `order_meaning` too. A caller that reconnects
+  has no last status, and the status that follows the row meets the first-status rows of the status
+  table. An open row alone, with no status known, says the order is listed and not whether it is
+  held, so it is `Unsettled`. In the Its `why_held` column, the `why_held` of the last status.
+- **Completed rows**: a completed row is final, so the rows ignore the last status and the pending
+  request, and a completed row no row reads is `Finished`, never `Unsettled`. A completed row cancelled
+  by the trader or by the system, or rejected by the system, is read from its `completed_status`. The
+  rejection text has one recording, a single downstream observation of a crypto run, where the
+  `Inactive` status and then the `Cancelled` listing of a rejected order were seen
+  ([Crypto orders on PAXOS](wire-facts/orders.md#crypto-orders-on-paxos-time-in-force-and-cash-quantity)).
+- **Open `Inactive` row**: the 201 recording lists the order in one poll that the recording says may
+  have shown frames pushed to the client rather than rows of a reply.
 
 | Row | Listing | Status | `completed_status` | Filled | Last status | Its `why_held` | Pending | Meaning | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| open: PendingSubmit | open | `PendingSubmit` | n/a | nothing | none | empty | `Place` | `Working { hold: Some(Unacknowledged) }` | [Option orders acknowledged late](wire-facts/orders.md#option-orders-acknowledged-late) |
+| open: PendingSubmit | open | `PendingSubmit` | n/a | nothing | none | empty, or no last status | `Place` | `Working { hold: Some(Unacknowledged) }` | [Option orders acknowledged late](wire-facts/orders.md#option-orders-acknowledged-late) |
 | open: working, not held | open | `PreSubmitted`, `Submitted` | n/a | nothing | working | empty | none | `Working { hold: None }` | [`open_orders` excludes finished orders](wire-facts/orders.md#open_orders-excludes-finished-orders) |
+| open: working, not held, change pending | open | `PreSubmitted`, `Submitted` | n/a | nothing | working | empty | `Modify` | `Working { hold: None }` | ASSUMED: [Statuses and listed rows of an order with an accepted modify](block-issues.md#statuses-and-listed-rows-of-an-order-with-an-accepted-modify) |
 | open: PreSubmitted, trigger | open | `PreSubmitted` | n/a | nothing | working | `trigger` | none | `Working { hold: Some(Trigger) }` | [Refused modifies leave the order working](wire-facts/orders.md#refused-modifies-leave-the-order-working)<br>[`why_held` values](wire-facts/orders.md#why_held-values) |
-| open: PendingCancel | open | `PendingCancel` | n/a | nothing | none, working | empty | `Cancel` | `CancelInFlight` | [Weekend cancel of a PreSubmitted ES order wedges in PendingCancel](wire-facts/orders.md#weekend-cancel-of-a-presubmitted-es-order-wedges-in-pendingcancel)<br>[Non-US orders outside and during the trading session](wire-facts/orders.md#non-us-orders-outside-and-during-the-trading-session) |
-| open: Inactive | open | `Inactive` | n/a | nothing | `Inactive` | empty | none | `Inactive` | [Order rejected with 201: events and listings](wire-facts/orders.md#order-rejected-with-201-events-and-listings) |
+| open: PreSubmitted, trigger, change pending | open | `PreSubmitted` | n/a | nothing | working | `trigger` | `Modify` | `Working { hold: Some(Trigger) }` | ASSUMED: [Statuses and listed rows of an order with an accepted modify](block-issues.md#statuses-and-listed-rows-of-an-order-with-an-accepted-modify) |
+| open: PendingCancel | open | `PendingCancel` | n/a | nothing | none, working | empty, or no last status | `Cancel` | `CancelInFlight` | [Weekend cancel of a PreSubmitted ES order wedges in PendingCancel](wire-facts/orders.md#weekend-cancel-of-a-presubmitted-es-order-wedges-in-pendingcancel)<br>[Non-US orders outside and during the trading session](wire-facts/orders.md#non-us-orders-outside-and-during-the-trading-session) |
+| open: PendingCancel, change pending | open | `PendingCancel` | n/a | nothing | none, working | empty, or no last status | `Modify` | `CancelInFlight` | ASSUMED: [Statuses and listed rows of an order with an accepted modify](block-issues.md#statuses-and-listed-rows-of-an-order-with-an-accepted-modify) |
+| open: Inactive (the recording may show pushed frames) | open | `Inactive` | n/a | nothing | `Inactive` | empty | none | `Inactive` | [Order rejected with 201: events and listings](wire-facts/orders.md#order-rejected-with-201-events-and-listings) |
 | open: Inactive, locate | open | `Inactive` | n/a | nothing | `Inactive` | `locate` | any | `Working { hold: Some(Locate) }` | ASSUMED: [A 404 and a locate hold on the short sale of a hard-to-borrow stock](block-issues.md#a-404-and-a-locate-hold-on-the-short-sale-of-a-hard-to-borrow-stock) |
-| completed: Filled | completed | `Filled` | any | something | none, `Filled` | empty | none | `Filled` | [Completed order `totalQuantity` is the unfilled quantity](wire-facts/orders.md#completed-order-totalquantity-is-the-unfilled-quantity) |
-| completed: cancelled by the trader | completed | `Cancelled` | `Cancelled by Trader` | any | none, `Cancelled` | empty | none | `Cancelled { discarded: false }` | [Completed order ids can be `0`](wire-facts/orders.md#completed-order-ids-can-be-0)<br>[Completed order `totalQuantity` is the unfilled quantity](wire-facts/orders.md#completed-order-totalquantity-is-the-unfilled-quantity) |
-| completed: rejected by the system | completed | `Cancelled` | starts `Rejected by System:` | nothing | none, `Inactive` | empty | none | `Rejected { created: true }` | [Crypto orders on PAXOS: time in force and cash quantity](wire-facts/orders.md#crypto-orders-on-paxos-time-in-force-and-cash-quantity)<br>[Order rejected with 201: events and listings](wire-facts/orders.md#order-rejected-with-201-events-and-listings) |
-| a listed status the crate does not model | any | `Unknown` | any | any | any | any | any | `Unmodeled` | LIBRARY: a status string this version of the crate does not model |
-| another listed row | any | any | any | any | any | any | any | `Unsettled` | LIBRARY: no recording shows this combination, so it settles nothing; read the order lists |
+| completed: Filled | completed | `Filled` | any | something | any | any | any | `Filled` | [Completed order `totalQuantity` is the unfilled quantity](wire-facts/orders.md#completed-order-totalquantity-is-the-unfilled-quantity) |
+| completed: cancelled by the trader or the system | completed | `Cancelled` | `Cancelled by Trader`, starts `Cancelled by System:` | any | any | any | any | `Cancelled { discarded: false }` | [Completed order ids can be `0`](wire-facts/orders.md#completed-order-ids-can-be-0)<br>[`adjusted_order_type` and `delta_neutral_order_type` echo](wire-facts/orders.md#adjusted_order_type-and-delta_neutral_order_type-echo) |
+| completed: rejected by the system (one downstream observation) | completed | `Cancelled` | starts `Rejected by System:` | nothing | any | any | any | `Rejected { created: true }` | [Crypto orders on PAXOS: time in force and cash quantity](wire-facts/orders.md#crypto-orders-on-paxos-time-in-force-and-cash-quantity)<br>[Order rejected with 201: events and listings](wire-facts/orders.md#order-rejected-with-201-events-and-listings) |
+| completed: another row | completed | any | any | any | any | any | any | `Finished` | LIBRARY: a completed row is final; no row of the table reads how this one ended |
+| open: a status the crate does not model | open | `Unknown` | n/a | any | any | any | any | `Unmodeled` | LIBRARY: a status string this version of the crate does not model |
+| another open row | open | any | n/a | any | any | any | any | `Unsettled` | LIBRARY: no recording shows this combination, so it settles nothing; read the order lists |
