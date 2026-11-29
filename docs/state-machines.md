@@ -395,3 +395,76 @@ a cited wire fact.
 | 10148 | OrderId 1 that needs to be cancelled cannot be cancelled, state: Filled. Order permId =1 | no | `InState { state: Some(Filled) }` | LIBRARY: the state is the word after "state:" |
 | 10148 | OrderId 1 that needs to be cancelled cannot be cancelled, state: Frozen. | no | `InState { state: Some(Unknown("Frozen")) }` | LIBRARY: a state the crate does not know is kept as Unknown |
 | 10148 | Order 1 cannot be cancelled. | no | `InState { state: None }` | LIBRARY: a text with no state |
+
+## Order frames
+
+[`orders::order_meaning`](https://docs.rs/ibapi/latest/ibapi/orders/fn.order_meaning.html) says
+what a frame TWS sent about an order means, as an
+[`OrderMeaning`](https://docs.rs/ibapi/latest/ibapi/orders/enum.OrderMeaning.html). A notice's code
+often does not settle it: a 201 rejects a new order and also refuses a change to a working one,
+and a 161 follows a cancel that ended the order as well as one that changed nothing. The caller
+passes an [`OrderContext`](https://docs.rs/ibapi/latest/ibapi/orders/struct.OrderContext.html):
+the last status TWS sent for the order, and the request of its own that TWS has not answered.
+For a cancel code the function calls [`Notice::cancel_reply`](#cancel-replies) and adds the two
+meanings that need the context. This section holds the rows for notices only.
+
+This is a classifier, not a machine: it has no state, and the table has no next state. A test runs
+every code in the table, and a sample of codes it does not list, against every last status and
+every pending request, and fails when a combination meets no row or more than one, or when the
+function returns another meaning than the row. When no row of a code covers the context at
+hand, the rows for its category answer. A notice of a category no order notice belongs to, such
+as a data farm status, has no meaning. In the Last status column,
+working means `PendingSubmit`, `PreSubmitted`, or `Submitted`. The text column holds samples, and
+an example of each row is tested (table in `meaning_tests.rs`).
+
+**Not an input**: TWS's link to IB. No recorded row changes with it. Three rows were recorded
+with the link lost and read the same: a held order's discard, a 10147 for an order placed after
+the 1100, and `ApiCancelled` for an order cancelled before creation
+([Orders during an internet outage](wire-facts/orders.md#orders-during-an-internet-outage)).
+
+**Silence**: TWS sends no frame for these orders.
+
+- A held order (`transmit` false) sends nothing and is in no order list. Its cancel draws
+  `Cancelled`, a 202 with a discard, and a 161
+  ([Held orders](wire-facts/orders.md#held-orders-listings-cancel-sequence-other-clients-release)).
+- An order a 1104 names was never created when it was placed before the 1100, and was rejected with
+  200 or created at the restore when placed after it
+  ([Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104)). Pass the 1104 only
+  for an order it names: the notice carries the ids in its text and nowhere else.
+
+| Row | Notice | Text | Last status | Pending | Meaning | Evidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| pending creation | 1104 | any | any | any | `AwaitingCreation` | [Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104) |
+| 200 before creation | 200 | any | none, `ApiPending` | any | `Rejected { created: false }` | [Orders during an internet outage](wire-facts/orders.md#orders-during-an-internet-outage)<br>[Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104) |
+| refused at entry | 110, 10244, 10317 | any | any | `Place` | `Rejected { created: false }` | [Order rejections outside the 200-399 band](wire-facts/orders.md#order-rejections-outside-the-200-399-band) |
+| duplicate id on a new order | 103 | any | any | `Place` | `Rejected { created: false }` | [Order rejections outside the 200-399 band](wire-facts/orders.md#order-rejections-outside-the-200-399-band) |
+| duplicate id on a change | 103 | any | any | `Modify` | `ModifyRefused { finished: false }` | [Modifying an order](wire-facts/orders.md#modifying-an-order) |
+| discarded at entry | 461, 10311 | any | any | `Place` | `Rejected { created: true }` | [Orders TWS discards (461 and 10311)](wire-facts/orders.md#orders-tws-discards-461-and-10311) |
+| 201 after Inactive | 201 | any | `Inactive` | any | `Rejected { created: true }` | [Order rejected with 201: events and listings](wire-facts/orders.md#order-rejected-with-201-events-and-listings) |
+| 201 or 321 on a change to a working order | 201, 321 | any | working | `Modify` | `ModifyRefused { finished: false }` | [Refused modifies leave the order working](wire-facts/orders.md#refused-modifies-leave-the-order-working) |
+| 201 after Filled | 201 | any | `Filled` | any | `ModifyRefused { finished: true }` | [Modifying an order](wire-facts/orders.md#modifying-an-order) |
+| 201 on a working order with nothing pending | 201 | any | working | none | `Unsettled` | ASSUMED: [A 201 for a working order with no request of the caller pending](block-issues.md#a-201-for-a-working-order-with-no-request-of-the-caller-pending) |
+| 201 before any status | 201 | any | none | any | `Rejected { created: true }` | ASSUMED: [A 201 that arrives before any status for the order](block-issues.md#a-201-that-arrives-before-any-status-for-the-order) |
+| 321 on a new order | 321 | any | any | `Place` | `Rejected { created: false }` | [Combo (BAG) shape and identity](wire-facts/orders.md#combo-bag-shape-and-identity)<br>[`adjusted_order_type` and `delta_neutral_order_type` echo](wire-facts/orders.md#adjusted_order_type-and-delta_neutral_order_type-echo) |
+| 104 on a change | 104 | any | any | any | `ModifyRefused { finished: true }` | [Modifying an order](wire-facts/orders.md#modifying-an-order) |
+| change refused, order working | 105, 329, 434, 10067, 10241 | any | any | any | `ModifyRefused { finished: false }` | [Modifying an order](wire-facts/orders.md#modifying-an-order)<br>[Refused modifies leave the order working](wire-facts/orders.md#refused-modifies-leave-the-order-working) |
+| change refused under request id 0 | 355, 10242 | any | any | any | `ModifyRefused { finished: false }` | [Modifying an order](wire-facts/orders.md#modifying-an-order)<br>[Refused modifies leave the order working](wire-facts/orders.md#refused-modifies-leave-the-order-working) |
+| 202 with a discard | 202 | has `discarded` | any | any | `Cancelled { discarded: true }` | [Held orders: listings, cancel sequence, other clients, release](wire-facts/orders.md#held-orders-listings-cancel-sequence-other-clients-release)<br>[Orders TWS discards (461 and 10311)](wire-facts/orders.md#orders-tws-discards-461-and-10311) |
+| 202 without a discard | 202 | lacks `discarded` | any | any | `Cancelled { discarded: false }` | [161 after a discard, and a cancel while one is in flight](wire-facts/orders.md#161-after-a-discard-and-a-cancel-while-one-is-in-flight) |
+| 10147 for an order TWS never created | 10147 | any | none, `ApiPending` | any | `CancelRefused(NotFound)` | [Cancel refusals](wire-facts/orders.md#cancel-refusals)<br>[Orders TWS names in 1104](wire-facts/orders.md#orders-tws-names-in-1104) |
+| 10147 after a status | 10147 | any | working, `PendingCancel`, `Filled`, `Cancelled`, `Inactive`, `ApiCancelled` or unknown | any | `CancelRefused(NotFound)` | ASSUMED: [Cancel from a new connection an order filled on an earlier one (TWS and Gateway), and on Gateway one cancelled on an earlier one](block-issues.md#cancel-from-a-new-connection-an-order-filled-on-an-earlier-one-tws-and-gateway-and-on-gateway-one-cancelled-on-an-earlier-one) |
+| 10148 for a cancel in flight | 10148 | has `state: PendingCancel` | any | any | `CancelInFlight` | [161 after a discard, and a cancel while one is in flight](wire-facts/orders.md#161-after-a-discard-and-a-cancel-while-one-is-in-flight) |
+| 10148 for another state | 10148 | lacks `state: PendingCancel` | any | any | `CancelRefused(InState { state })`, the state the text names | [Cancel refusals](wire-facts/orders.md#cancel-refusals) |
+| 161 after Cancelled | 161 | any | `Cancelled` | any | `Cancelled { discarded: true }` | [Held orders: listings, cancel sequence, other clients, release](wire-facts/orders.md#held-orders-listings-cancel-sequence-other-clients-release) |
+| 161 otherwise | 161 | any | none, `ApiPending`, working, `PendingCancel`, `Filled`, `Inactive`, `ApiCancelled` or unknown | any | `Unsettled` | [161 after a discard, and a cancel while one is in flight](wire-facts/orders.md#161-after-a-discard-and-a-cancel-while-one-is-in-flight)<br>[`ext_operator` and `manual_order_indicator` on orders and cancels](wire-facts/orders.md#ext_operator-and-manual_order_indicator-on-orders-and-cancels) |
+| 10363 about a cancel | 10363 | has `CancelOrderRequest` | any | any | `CancelRefused(Refused)` | [`ext_operator` and `manual_order_indicator` on orders and cancels](wire-facts/orders.md#ext_operator-and-manual_order_indicator-on-orders-and-cancels) |
+| 399 warning | 399 | has `Warning:` | any | any | `Advisory` | [Non-US orders outside and during the trading session](wire-facts/orders.md#non-us-orders-outside-and-during-the-trading-session) |
+| 10349 | 10349 | any | any | any | `Advisory` | [`exercise_options` replies](wire-facts/orders.md#exercise_options-replies) |
+| 2109 | 2109 | any | any | any | `Advisory` | LIBRARY: a code of the warning band, which never rejects; no recording shows it |
+| 404 | 404 | any | any | any | `Working { hold: Some(Locate) }` | ASSUMED: [A 404 and a locate hold on the short sale of a hard-to-borrow stock](block-issues.md#a-404-and-a-locate-hold-on-the-short-sale-of-a-hard-to-borrow-stock) |
+| 135 | 135 | any | any | any | `Unsettled` | ASSUMED: [A 135 for an order id TWS does not know](block-issues.md#a-135-for-an-order-id-tws-does-not-know) |
+| another code of the band, new order | another code, category OrderRejection | any | none | `Place` | `Rejected { created: false }` | LIBRARY: ORDER_REJECTION_CODE_RANGE; a code no probe covered rejects a new order |
+| another code of the band, no status and no new order | another code, category OrderRejection | any | none | none, `Modify`, `Cancel` | `Unsettled` | LIBRARY: a code of the band proves nothing about an order TWS has told the caller of |
+| another code of the band, after a status | another code, category OrderRejection | any | `ApiPending`, working, `PendingCancel`, `Filled`, `Cancelled`, `Inactive`, `ApiCancelled` or unknown | any | `Unsettled` | LIBRARY: a code of the band proves nothing about an order TWS has told the caller of |
+| another order change code or error | another code, category OrderChangeRejection, Error | any | any | any | `Unsettled` | LIBRARY: NoticeCategory::Error proves nothing |
+| a notice of no order category | another code, category Cancellation, Warning, SystemMessage, RequestError, DataAdvisory | any | any | any | none: not about an order | LIBRARY: connectivity, data farm, request and data advisory notices concern no order |

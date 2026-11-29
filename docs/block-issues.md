@@ -229,3 +229,36 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
   ([cancel from a new connection](wire-facts/orders.md#cancel-from-a-new-connection-of-an-order-finished-on-an-earlier-one)).
   Also cancel a working order from another client id: 10147, as for a held order?
 - **When:** needs FX open.
+
+### A 201 for a working order with no request of the caller pending
+
+- **Rows:** order frames: a 201 after a working status with no request pending is `Unsettled`.
+- **Run on paper TWS:** no run forces it. When a 201 reaches an order whose last status is
+  `PreSubmitted`, `Submitted` or `PendingSubmit` while the caller has no place, modify or cancel
+  unanswered, record the notices and statuses around it and what the order lists show.
+- **When:** nothing to schedule; record it when it appears.
+
+### A 201 that arrives before any status for the order
+
+- **Rows:** order frames: a 201 with no status before it is a rejection TWS holds a record of.
+- **Run on paper TWS:** with `IBAPI_RAW_CAPTURE_DIR` set, place an order that TWS rejects with 201
+  (an `ext_operator` of 17 letters, as in
+  [`ext_operator` and `manual_order_indicator` on orders and cancels](wire-facts/orders.md#ext_operator-and-manual_order_indicator-on-orders-and-cancels))
+  and record whether any OpenOrder or OrderStatus frame comes before the 201.
+- **When:** a weekend is fine.
+
+### A 404 and a locate hold on the short sale of a hard-to-borrow stock
+
+- **Rows:** order frames: a 404 means the order works, held for a locate.
+- **Run on paper TWS:** during US hours, sell short a stock IB lists as hard to borrow, record the
+  notices, the statuses and `why_held` while the order waits, and whether open orders list it;
+  then cancel it and record the reply.
+- **When:** needs a trading day, US regular hours.
+
+### A 135 for an order id TWS does not know
+
+- **Rows:** order frames: a 135 settles nothing about the order.
+- **Run on paper TWS:** none known: TWS answered every cancel of an unknown id with 10147
+  ([Cancel refusals](wire-facts/orders.md#cancel-refusals)). Record the notices around a 135
+  when one appears.
+- **When:** nothing to schedule; record it when it appears.

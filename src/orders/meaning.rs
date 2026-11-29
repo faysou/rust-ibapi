@@ -218,3 +218,7 @@ fn cancel_meaning(reply: CancelReply, last: Option<&OrderStatusKind>) -> OrderMe
         CancelReply::NotFound | CancelReply::InState { .. } | CancelReply::Refused => OrderMeaning::CancelRefused(reply),
     }
 }
+
+#[cfg(test)]
+#[path = "meaning_tests.rs"]
+mod tests;
