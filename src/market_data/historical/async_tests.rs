@@ -1442,6 +1442,47 @@ async fn historical_ticks_last_answered_with_midpoints_fails() {
     );
 }
 
+/// `one_shot_timeout` also bounds the send. A write still pending at the deadline returns
+/// `Error::Timeout`; the frame it had started finishes in the background, so the shared socket
+/// is not cut mid-frame, and the request is then cancelled at TWS.
+#[tokio::test(start_paused = true)]
+async fn historical_ticks_timeout_leaves_an_accepted_write_to_finish() {
+    use tokio::time::{advance, sleep, timeout, Duration};
+
+    let bus = Arc::new(MessageBusStub::default().keeping_channels_open());
+    let (accepted, flush) = bus.stall_next_request_send();
+    let client = Client::stubbed(bus.clone(), server_versions::CANCEL_CONTRACT_DATA).with_one_shot_timeout(Duration::from_secs(1));
+    let contract = test_contract();
+    let request = client
+        .historical_ticks(&contract)
+        .ending(datetime!(2023-04-01 16:00 UTC))
+        .count(10)
+        .last();
+    tokio::pin!(request);
+    tokio::select! {
+        accepted = accepted => accepted.unwrap(),
+        result = &mut request => panic!("request should be writing, got {result:?}"),
+    }
+
+    advance(Duration::from_secs(1)).await;
+    let result = timeout(Duration::from_secs(1), &mut request)
+        .await
+        .expect("one_shot_timeout did not bound the pending write");
+    let written_at_timeout = bus.request_messages.read().unwrap().len();
+    flush.send(()).expect("the started frame must still be owned");
+    timeout(Duration::from_secs(1), async {
+        while bus.request_messages.read().unwrap().len() < 2 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the finished write did not release the request to be cancelled");
+
+    assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+    assert_eq!(written_at_timeout, 1);
+    assert_eq!(tick_requests_and_cancels(&bus).await, (1, 1));
+}
+
 /// `one_shot_timeout` bounds every read: a frame, then silence, times out and
 /// cancels the request at TWS.
 #[tokio::test]

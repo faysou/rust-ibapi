@@ -307,6 +307,7 @@ mod async_impl {
     use crate::subscriptions::common::{filter_notice, gap_as_error};
     use crate::subscriptions::r#async::Subscription;
     use crate::subscriptions::StreamDecoder;
+    use crate::transport::r#async::WriteAdmission;
     use crate::Error;
 
     /// Deadline for a request-id one-shot starting now: `one_shot_timeout`
@@ -324,6 +325,39 @@ mod async_impl {
             Some(deadline) if Instant::now() >= deadline => Err(Error::Timeout),
             _ => Ok(()),
         }
+    }
+
+    /// Sends the request `send` builds, waiting for its rate slot and write no later than
+    /// `deadline`: past it, `Error::Timeout`. A write already started at the deadline finishes
+    /// in a task of its own, so the frame is not cut off on the shared socket, and the
+    /// subscription it returns is dropped there, which cancels the request at TWS. Without a
+    /// deadline the send waits as long as it takes.
+    pub(crate) async fn send_with_deadline<T, Fut>(
+        client: &Client,
+        deadline: Option<Instant>,
+        send: impl FnOnce(Option<WriteAdmission>) -> Result<Fut, Error>,
+    ) -> Result<Subscription<T>, Error>
+    where
+        T: StreamDecoder<T> + Send + 'static,
+        Fut: std::future::Future<Output = Result<Subscription<T>, Error>> + Send + 'static,
+    {
+        let Some(deadline) = deadline else {
+            return send(None)?.await;
+        };
+        check_deadline(Some(deadline))?;
+        let (admission, cancel_write) = WriteAdmission::new(deadline);
+        let task = client.message_bus.runtime_handle().spawn(send(Some(admission))?);
+        let subscription = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => return Err(Error::Timeout),
+            result = task => match result {
+                Ok(subscription) => subscription?,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(_) => return Err(Error::Shutdown),
+            },
+        };
+        drop(cancel_write);
+        Ok(subscription)
     }
 
     /// One-shot request answered on the shared channel for its message type,
