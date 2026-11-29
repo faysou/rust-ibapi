@@ -38,8 +38,10 @@ pub struct Fill {
     /// from [`FillMatcher::take_expired`].
     pub commission: Option<CommissionAndFeesReport>,
     /// For a combo fill ([`FillMatcher::add_combo`], or any combo in a reply given to
-    /// [`FillMatcher::pair_executions`]), the fills of the combo's legs in arrival order, each
-    /// with its own commission report. `execution` is then the combo-level
+    /// [`FillMatcher::pair_executions`]), the fills of the combo's legs in the order they joined
+    /// the combo fill: the order of their reports when the legs waited for them. Read
+    /// [`Fill::combo_legs`] for which leg each is. Each leg has its own commission report.
+    /// `execution` is then the combo-level
     /// execution: security type [`Spread`](crate::contracts::SecurityType::Spread), the combo's
     /// quantity and net price, normally without a commission. When several revisions of a leg execution
     /// are available before assembly, only the latest contributes to this list. Empty for any
@@ -902,6 +904,11 @@ impl FillMatcher {
     /// without a report: a report for it has come since (as [`ReportMatch::Late`]; pair the
     /// two yourself), [`memory`](Self::memory) dropped the record, or the matcher never
     /// handed it out.
+    ///
+    /// A leg of a combo put back after the matcher handed it out with its combo waits alone:
+    /// its report is [`ReportMatch::ComboPending`], and the next [`take_expired`](Self::take_expired)
+    /// hands the leg out by itself, in [`Unpaired::fills`], with its fee. A caller that already
+    /// emitted that leg as part of the combo fill must not emit it again.
     ///
     /// # Examples
     ///

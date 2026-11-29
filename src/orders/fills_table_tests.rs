@@ -1033,7 +1033,7 @@ const SEQUENCES: &[Sequence] = &[
     Sequence {
         name: "put back a leg handed out with its combo",
         announced: true,
-        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Expire, PutBack(Leg1), Rep(Leg1)],
+        arrivals: &[Exec(Combo), Exec(Leg1), Exec(Leg2), Expire, PutBack(Leg1), Rep(Leg1), Expire],
         results: &[
             "nothing",
             "nothing",
@@ -1041,8 +1041,9 @@ const SEQUENCES: &[Sequence] = &[
             "unpaired fills: combo [leg 1, leg 2]",
             "taken back",
             "ComboPending",
+            "unpaired fills: leg 1 +fee",
         ],
-        after: "combo: handed out, no report; leg 1: held, reported; leg 2: handed out, no report",
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, no report",
         evidence: &[POLICY_PUT_BACK],
     },
     Sequence {

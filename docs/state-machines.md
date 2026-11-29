@@ -407,9 +407,17 @@ live in `src/orders/fills_table_tests.rs`. Tests run every row through the real 
 **Coverage**: the first table covers one execution and its report, every state and every event.
 The second covers a combo of the recorded shape (a combo-level execution and two legs of ratio 1,
 each with a report) as sequences of arrivals: the recorded order, the other orders and the expiry
-points the matcher handles differently, replies, and a revised leg. It does not cover every
-combination of combo parts, combos of more than two legs, a leg filled by several executions,
-fills of one order interleaved, or a custom `expects_report` rule.
+points the matcher handles differently, replies, and a revised leg. It does not cover:
+
+- every combination of combo parts, combos of more than two legs, a leg filled by several
+  executions, fills of one order interleaved, or a custom `expects_report` rule;
+- an expiry that counts from a combo's first part while its other parts are younger: in the
+  table every arrival of a sequence happens at one instant;
+- a leg or a report that arrives after the expiry handed out its combo, other than the rows
+  shown;
+- the bounded memory of combos: an evicted announcement, or `memory(0)`, which turns
+  announcements off;
+- a reply that arrives before the live copies of a combo.
 
 ### One execution and its report
 
@@ -517,7 +525,7 @@ that came.
 | expiry after the combo is complete | announced | 1. combo execution<br>2. leg 1 execution<br>3. leg 2 execution<br>4. leg 1 report<br>5. leg 2 report<br>6. expiry | 1. nothing<br>2. nothing<br>3. nothing<br>4. ComboPending<br>5. Paired: combo [leg 1 +fee, leg 2 +fee]<br>6. nothing | combo: handed out, no report<br>leg 1: handed out, reported<br>leg 2: handed out, reported | [Combo (BAG) executions and commissions](wire-facts/orders.md#combo-bag-executions-and-commissions)<br>LIBRARY: the expiry takes what has waited at least max_wait |
 | reports only | announced | 1. leg 1 report<br>2. leg 2 report<br>3. expiry | 1. Waiting<br>2. Waiting<br>3. unpaired reports: leg 1, leg 2 | leg 1: unknown<br>leg 2: unknown | [Combo (BAG) executions and commissions](wire-facts/orders.md#combo-bag-executions-and-commissions)<br>LIBRARY: the expiry takes what has waited at least max_wait |
 | a leg expires before the combo-level execution | announced | 1. leg 1 execution<br>2. expiry<br>3. combo execution<br>4. expiry | 1. nothing<br>2. unpaired fills: leg 1<br>3. nothing<br>4. unpaired fills: combo | combo: handed out, no report<br>leg 1: handed out, no report | ASSUMED: [observe combo fills with a raw capture for corrections, a leg before its combo-level execution, and a combo-level report](block-issues.md#observe-combo-fills-with-a-raw-capture-for-corrections-a-leg-before-its-combo-level-execution-and-a-combo-level-report)<br>LIBRARY: the expiry takes what has waited at least max_wait |
-| put back a leg handed out with its combo | announced | 1. combo execution<br>2. leg 1 execution<br>3. leg 2 execution<br>4. expiry<br>5. put back leg 1<br>6. leg 1 report | 1. nothing<br>2. nothing<br>3. nothing<br>4. unpaired fills: combo [leg 1, leg 2]<br>5. taken back<br>6. ComboPending | combo: handed out, no report<br>leg 1: held, reported<br>leg 2: handed out, no report | LIBRARY: put_back takes back only an execution handed out without a report |
+| put back a leg handed out with its combo | announced | 1. combo execution<br>2. leg 1 execution<br>3. leg 2 execution<br>4. expiry<br>5. put back leg 1<br>6. leg 1 report<br>7. expiry | 1. nothing<br>2. nothing<br>3. nothing<br>4. unpaired fills: combo [leg 1, leg 2]<br>5. taken back<br>6. ComboPending<br>7. unpaired fills: leg 1 +fee | combo: handed out, no report<br>leg 1: handed out, reported<br>leg 2: handed out, no report | LIBRARY: put_back takes back only an execution handed out without a report |
 | reply, not announced | not announced | 1. reply with combo execution, leg 1 execution, leg 2 execution, leg 1 report, leg 2 report | 1. fills: combo [leg 1 +fee, leg 2 +fee] | combo: handed out, no report<br>leg 1: handed out, reported<br>leg 2: handed out, reported | [Executions: request id on replies and live fills](wire-facts/orders.md#executions-request-id-on-replies-and-live-fills)<br>[Combo (BAG) executions and commissions](wire-facts/orders.md#combo-bag-executions-and-commissions) |
 | reply, announced | announced | 1. reply with combo execution, leg 1 execution, leg 2 execution, leg 1 report, leg 2 report | 1. fills: combo [leg 1 +fee, leg 2 +fee] | combo: handed out, no report<br>leg 1: handed out, reported<br>leg 2: handed out, reported | [Executions: request id on replies and live fills](wire-facts/orders.md#executions-request-id-on-replies-and-live-fills)<br>[Combo (BAG) executions and commissions](wire-facts/orders.md#combo-bag-executions-and-commissions) |
 | reply without the last report, then the report | not announced | 1. reply with combo execution, leg 1 execution, leg 2 execution, leg 1 report<br>2. leg 2 report | 1. unpaired fills: combo [leg 1 +fee, leg 2]<br>2. Late | combo: handed out, no report<br>leg 1: handed out, reported<br>leg 2: handed out, reported | [Executions: request id on replies and live fills](wire-facts/orders.md#executions-request-id-on-replies-and-live-fills)<br>[Combo (BAG) executions and commissions](wire-facts/orders.md#combo-bag-executions-and-commissions) |
