@@ -11,7 +11,6 @@ links from commits, PRs and code comments still lead somewhere.
 - [HistoricalDataEnd timestamp renderings](#historicaldataend-timestamp-renderings-904) (#904): needs a raw capture of a new rendering
 - [Preset attached orders: child lifecycle](#preset-attached-orders-child-lifecycle-905) (#905): needs order presets defined on the paper account
 - [Overlapping replies during an internet outage](#overlapping-replies-during-an-internet-outage): needs live runs of the probes below
-
 - [State machines: open assumptions](#state-machines-open-assumptions): needs live runs of the probes below
 
 ## HistoricalDataEnd timestamp renderings (#904)
@@ -94,6 +93,7 @@ Rebuild the probe as a temporary `#[ignore]`d in-crate async test: open `order_u
 - **Run on paper TWS:** send `reqOpenOrders` 1 s after the 1100 and a second one 30 s later, both
   held, and record which reply arrives first. Change a resting order between the two to see
   whether a held reply lists the orders as they were when it was sent or when it was answered.
+- **When:** needs an outage; a weekend is fine.
 
 ## State machines: open assumptions
 

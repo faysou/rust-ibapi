@@ -78,39 +78,6 @@ the API socket up (#1300, #1315, #1323).*
 - `positions()` ends a subscription that is still waiting for its `PositionEnd` on a 2151, with
   `Err(Error::Notice)`. A subscription that already has its `PositionEnd` yields the 2151 as a
   `Notice` and stays open (`PositionUpdate::notice_fails_initial_batch`).
-- **Not probed:** two positions requests pending at once (one 2151 or one each), including one
-  still mid-dump when a newer request draws the 2151, which `positions()` also ends; whether a
-  request sent after the 1102 completes on a client whose earlier request got 2151;
-  `positions_multi` (which has a request id) during an outage.
-
-### Exchange on positions, executions and order echoes
-
-*Live 2026-11-24 21:45-22:10 UTC (US closed), paper TWS, server 223; `positions`,
-`executions` with an empty filter, and order replies.*
-
-| Frame                                   | `contract.exchange`                                                                                                | `contract.primaryExchange` |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------- |
-| Position, AAPL options (3 contracts)    | `AMEX`                                                                                                             | empty                      |
-| Position, AAPL and MSFT stock           | `NASDAQ`                                                                                                           | empty                      |
-| Position, SPY                           | `ARCA`                                                                                                             | empty                      |
-| Position, ES future and futures options | `CME`                                                                                                              | empty                      |
-| Execution (129 of the day's)            | the executing venue: `IEX`, `IBKRATS`, `ARCA` for AAPL stock; `MX2`, `BOX`, `PHLX`, `ISE`, `EDGX` for AAPL options | empty                      |
-| OpenOrder echo                          | the exchange the order was sent with: `SMART` for AAPL, VOD and 7203; `SEHK`, `HKFE` when sent there               | as sent                    |
-
-- A position names a listing exchange, not where the position traded: AAPL options came back
-  with `AMEX` whatever venue filled them, stocks with their primary listing in `exchange` and an
-  empty `primaryExchange`. Match a position to an order or execution by `conId`, not by
-  exchange.
-- An execution's `contract.exchange` equalled `execution.exchange` (the venue that filled) in all
-  129. The pair from an exercise of an AAPL 2026-11-27 340 call (the option sold at 0, 100 AAPL
-  bought at 340) reported `SMART` in both.
-- 2026-11-25 (US RTH): AAPL echoes for orders sent to SMART and IEX carried that exchange and an
-  empty `primaryExchange`; EUR.USD fills reported `IDEALPRO` in both exchange fields. A downstream
-  adapter reported stock executions on `EUDARK`, `TGATE`, `FWB`, `IEX` and `ARCA` the same day;
-  not re-probed (no stock fills placed).
-- **Not probed:** positions in non-US contracts (none held); a stock whose primary listing is
-  not its usual SMART destination.
-
 - A request-less 2151 retires outstanding positions replies in the client's count, since TWS
   sent nothing more for the request it answered: one for each subscription it ends, and one
   when it ends none (`UnansweredReplies::refused`).
@@ -160,6 +127,59 @@ three runs; #1312.*
 - **Not probed:** a cancel sent after some `Position` frames arrived; a cancel with a busier
   account whose reply takes longer than the cancel's round trip; IB Gateway.
 
+### Account streams across an internet outage
+
+*Live 2026-11-25 and 2026-11-26, paper TWS, server 223; Wi-Fi off for 15 s, 2 min, 6 min and
+20 min, router uplink unplugged for 2 min; #1300.*
+
+- Account summary, positions and PnL resumed on the same subscription with no action. Positions
+  re-sent the 4 open positions, no `PositionEnd`, 2.0 to 3.3 s before the 1102; account summary
+  pushed 0.1 to 1.9 s after it.
+- PnL pushed twice during the 6-minute outage. At restore one client's stream carried one value
+  far off (unrealized -63,090 between values near -86,000); a `reqPnL` sent at restore first
+  answered all zeros.
+- 2026-11-26: at the restore every PnL stream, old or new, carried one item with all values zero,
+  then normal values within 1 s (2 of 2 runs). Skip a lone zero item after the 1102:
+
+  ```text
+  12:34:01.191 [pnl/raw] data n=1 last=daily=Some(0.0) unrealized=Some(0.0) realized=Some(0.0)
+  12:34:02.192 [pnl/raw] data n=1 last=daily=Some(16966.52181) unrealized=Some(-21835.02651958752) realized=Some(-227.25718285)
+  ```
+
+- `reqAccountUpdates` resumed on the same subscription 2.1 s before the 1102, positions 2.2 s
+  before it, account summary 0.1 s after it.
+- A `reqPositions` sent after the 1100: see
+  [A positions request during an internet outage gets 2151, then nothing](#a-positions-request-during-an-internet-outage-gets-2151-then-nothing).
+- **Not probed:** model variants; a positions change during the outage.
+
+### Exchange on positions, executions and order echoes
+
+*Live 2026-11-24 21:45-22:10 UTC (US closed), paper TWS, server 223; `positions`,
+`executions` with an empty filter, and order replies.*
+
+| Frame                                   | `contract.exchange`                                                                                                | `contract.primaryExchange` |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------- |
+| Position, AAPL options (3 contracts)    | `AMEX`                                                                                                             | empty                      |
+| Position, AAPL and MSFT stock           | `NASDAQ`                                                                                                           | empty                      |
+| Position, SPY                           | `ARCA`                                                                                                             | empty                      |
+| Position, ES future and futures options | `CME`                                                                                                              | empty                      |
+| Execution (129 of the day's)            | the executing venue: `IEX`, `IBKRATS`, `ARCA` for AAPL stock; `MX2`, `BOX`, `PHLX`, `ISE`, `EDGX` for AAPL options | empty                      |
+| OpenOrder echo                          | the exchange the order was sent with: `SMART` for AAPL, VOD and 7203; `SEHK`, `HKFE` when sent there               | as sent                    |
+
+- A position names a listing exchange, not where the position traded: AAPL options came back
+  with `AMEX` whatever venue filled them, stocks with their primary listing in `exchange` and an
+  empty `primaryExchange`. Match a position to an order or execution by `conId`, not by
+  exchange.
+- An execution's `contract.exchange` equalled `execution.exchange` (the venue that filled) in all
+  129. The pair from an exercise of an AAPL 2026-11-27 340 call (the option sold at 0, 100 AAPL
+  bought at 340) reported `SMART` in both.
+- 2026-11-25 (US RTH): AAPL echoes for orders sent to SMART and IEX carried that exchange and an
+  empty `primaryExchange`; EUR.USD fills reported `IDEALPRO` in both exchange fields. A downstream
+  adapter reported stock executions on `EUDARK`, `TGATE`, `FWB`, `IEX` and `ARCA` the same day;
+  not re-probed (no stock fills placed).
+- **Not probed:** positions in non-US contracts (none held); a stock whose primary listing is
+  not its usual SMART destination.
+
 ### A second `reqAccountUpdates` for the subscribed account draws no reply unless unsubscribed first
 
 *Live 2026-11-25 10:20-10:28 UTC off-hours, paper TWS, server 223, single account, sync.*
@@ -190,28 +210,3 @@ three runs; #1312.*
 - **Not probed:** updates for the subscribed account after the other-account request (the
   account has no second account to switch to, and no change happened in the window), an FA
   account, RTH, or an unsubscribe while a dump is stalled.
-
-### Account streams across an internet outage
-
-*Live 2026-11-25 and 2026-11-26, paper TWS, server 223; Wi-Fi off for 15 s, 2 min, 6 min and
-20 min, router uplink unplugged for 2 min; #1300.*
-
-- Account summary, positions and PnL resumed on the same subscription with no action. Positions
-  re-sent the 4 open positions, no `PositionEnd`, 2.0 to 3.3 s before the 1102; account summary
-  pushed 0.1 to 1.9 s after it.
-- PnL pushed twice during the 6-minute outage. At restore one client's stream carried one value
-  far off (unrealized -63,090 between values near -86,000); a `reqPnL` sent at restore first
-  answered all zeros.
-- 2026-11-26: at the restore every PnL stream, old or new, carried one item with all values zero,
-  then normal values within 1 s (2 of 2 runs). Skip a lone zero item after the 1102:
-
-  ```text
-  12:34:01.191 [pnl/raw] data n=1 last=daily=Some(0.0) unrealized=Some(0.0) realized=Some(0.0)
-  12:34:02.192 [pnl/raw] data n=1 last=daily=Some(16966.52181) unrealized=Some(-21835.02651958752) realized=Some(-227.25718285)
-  ```
-
-- `reqAccountUpdates` resumed on the same subscription 2.1 s before the 1102, positions 2.2 s
-  before it, account summary 0.1 s after it.
-- A `reqPositions` sent after the 1100: see
-  [A positions request during an internet outage gets 2151, then nothing](#a-positions-request-during-an-internet-outage-gets-2151-then-nothing).
-- **Not probed:** model variants; a positions change during the outage.

@@ -2031,6 +2031,63 @@ The compiler finds every read, write and struct literal. It doesn't catch the se
 `{"ThirdParty":{"designated_location":"XYZ"}}` or `{"Unknown":{..}}`. 5.x `Order` JSON as a
 whole already doesn't load (§46, §47).
 
+### 66. 10197 continues a `market_data` subscription
+
+During an internet outage TWS sends error 10197 ("No market data during competing live session")
+on a `reqMktData` request and keeps the request: its ticks resume on the same request id once the
+farms are back. 5.x ended the subscription with `Err(Error::Notice)` for 10197 and sent the
+cancel, so the caller lost a request TWS would have resumed.
+
+A `market_data` subscription now yields 10197 as `SubscriptionItem::Notice` and keeps reading.
+Dropping or cancelling it still sends `cancelMktData`, since the request is live. Tick-by-tick,
+depth, realtime bars and the other request types still end on 10197.
+
+```rust,ignore
+// 5.x: the stream ended on 10197; the caller re-requested
+match item {
+    Err(Error::Notice(n)) if n.code == 10197 => { /* re-request market data */ }
+    // ...
+}
+
+// 6.0: a notice; keep reading the same subscription
+match item {
+    Ok(SubscriptionItem::Notice(n)) if n.code == 10197 => { /* no data until the farms are back */ }
+    // ...
+}
+```
+
+The compiler catches none of this. Code that stopped or re-requested on `Err` for 10197 sees a
+notice instead; `iter_data` and `filter_data` drop it. A snapshot reads on after 10197 too, and
+no run showed whether TWS still sends its `SnapshotEnd` then; `snapshot_once` bounds the wait.
+
+### 68. `resubscribing` reopens a stream after 1101
+
+TWS sends 1101 ("connectivity restored, data lost") when its link to IB returns and it no longer
+serves the requests opened before the loss. 5.x `Client::resubscribing` did nothing on 1101:
+market data, tick-by-tick, realtime bar and depth streams stayed open with no data and no error.
+
+The wrapper now yields the 1101 as `SubscriptionItem::Notice`, writes the old request's cancel,
+and calls `open` again. 1102 ("data maintained") changes nothing.
+
+```rust,ignore
+// 5.x: watch the notice stream and re-request on 1101
+for notice in client.notice_stream().iter() {
+    if notice.code == 1101 { /* drop the subscription, open it again */ }
+}
+
+// 6.0: the wrapped stream reopens; mark the gap on its notice
+match item {
+    Ok(SubscriptionItem::Notice(n)) if n.code == 1101 => { /* gap: reset book or bar state */ }
+    // ...
+}
+```
+
+The compiler catches none of this. A caller that re-requests a wrapped stream on 1101 itself now
+opens a second request; remove that handling. Streams not wrapped in `resubscribing` still need it.
+
+No 1101 arrived in the outage runs behind these changes, so the reopen follows IB's documentation
+rather than a capture.
+
 ### 67. `OrderData::order_id` is removed; read `order.order_id`
 
 `OrderData::order_id` duplicated `order.order_id`. For an open order both held the same id; for a
@@ -2058,30 +2115,6 @@ record on `order.perm_id`.
 
 To read a completed record's status and quantities, use `OrderData::completed_order_status()`.
 A completed order's `order.total_quantity` is the quantity left unfilled, not the size ordered.
-
-### 69. Order codes outside 200-399 move out of `NoticeCategory::Error`
-
-Thirteen order codes outside the order-rejection band no longer classify as `NoticeCategory::Error`.
-Each was verified against a paper account (`docs/wire-facts/orders.md`):
-
-| Codes | Category | Meaning |
-| ----- | -------- | ------- |
-| 103, 110, 461, 10244, 10311, 10317 | `OrderRejection` | TWS rejected a new order and created none |
-| 104, 105, 10067, 10147, 10148, 10241, 10242 | `OrderChangeRejection` (new) | TWS refused a cancel or modify, and the request changed nothing |
-
-`NoticeCategory` is `#[non_exhaustive]`, so a `match` compiles unchanged, but a
-`NoticeCategory::Error` arm no longer sees these codes. `is_error()` is still
-true for all of them, and they still end the `place_order` or `cancel_order` subscription that
-receives them, except 10242, which arrives with request id 0 and so reaches no order
-subscription. A wildcard arm is where the seven `OrderChangeRejection` codes now land.
-
-Check code that drops an order on `is_order_rejection()`. On a modify of a working order, TWS also
-answers with an `OrderRejection` code (201, 321), and the order goes on working with its earlier
-terms. Treat the order as gone only when no status has been seen for it. For an
-`OrderChangeRejection`, the order keeps its state; read its statuses or `open_orders` to learn it.
-
-A refused cancel or modify that arrives before any status for the order no longer starts an
-`order_status_stream`, so `wait_for_fill` does not report it as `OrderOutcome::Rejected`.
 
 ### 70. A cancel or modify no longer ends the order's earlier subscription
 
@@ -2126,6 +2159,30 @@ subscription instead of the request, and copied every reply, with its commission
 - **`executions()`**: a reply receives commission reports for the executions it lists until its
   end marker. Overlapping replies for the same execution each receive the report, while each
   reply suppresses repeated copies of its current report. Use `execution_id` to apply changes.
+
+### 69. Order codes outside 200-399 move out of `NoticeCategory::Error`
+
+Thirteen order codes outside the order-rejection band no longer classify as `NoticeCategory::Error`.
+Each was verified against a paper account (`docs/wire-facts/orders.md`):
+
+| Codes | Category | Meaning |
+| ----- | -------- | ------- |
+| 103, 110, 461, 10244, 10311, 10317 | `OrderRejection` | TWS rejected a new order and created none |
+| 104, 105, 10067, 10147, 10148, 10241, 10242 | `OrderChangeRejection` (new) | TWS refused a cancel or modify, and the request changed nothing |
+
+`NoticeCategory` is `#[non_exhaustive]`, so a `match` compiles unchanged, but a
+`NoticeCategory::Error` arm no longer sees these codes. `is_error()` is still
+true for all of them, and they still end the `place_order` or `cancel_order` subscription that
+receives them, except 10242, which arrives with request id 0 and so reaches no order
+subscription. A wildcard arm is where the seven `OrderChangeRejection` codes now land.
+
+Check code that drops an order on `is_order_rejection()`. On a modify of a working order, TWS also
+answers with an `OrderRejection` code (201, 321), and the order goes on working with its earlier
+terms. Treat the order as gone only when no status has been seen for it. For an
+`OrderChangeRejection`, the order keeps its state; read its statuses or `open_orders` to learn it.
+
+A refused cancel or modify that arrives before any status for the order no longer starts an
+`order_status_stream`, so `wait_for_fill` does not report it as `OrderOutcome::Rejected`.
 
 ### 72. `Quote` reads `None` for a side with no quote
 
@@ -2224,60 +2281,3 @@ The compiler finds an exhaustive `match` on `TimeInForce` that lacks the new arm
 a comparison or match against `Unknown("Minutes")`: that code still compiles and no longer
 matches. Serialized, `TimeInForce` is the wire string, so an `Order` with it writes `"Minutes"`
 and reads back as the new variant.
-
-### 66. 10197 continues a `market_data` subscription
-
-During an internet outage TWS sends error 10197 ("No market data during competing live session")
-on a `reqMktData` request and keeps the request: its ticks resume on the same request id once the
-farms are back. 5.x ended the subscription with `Err(Error::Notice)` for 10197 and sent the
-cancel, so the caller lost a request TWS would have resumed.
-
-A `market_data` subscription now yields 10197 as `SubscriptionItem::Notice` and keeps reading.
-Dropping or cancelling it still sends `cancelMktData`, since the request is live. Tick-by-tick,
-depth, realtime bars and the other request types still end on 10197.
-
-```rust,ignore
-// 5.x: the stream ended on 10197; the caller re-requested
-match item {
-    Err(Error::Notice(n)) if n.code == 10197 => { /* re-request market data */ }
-    // ...
-}
-
-// 6.0: a notice; keep reading the same subscription
-match item {
-    Ok(SubscriptionItem::Notice(n)) if n.code == 10197 => { /* no data until the farms are back */ }
-    // ...
-}
-```
-
-The compiler catches none of this. Code that stopped or re-requested on `Err` for 10197 sees a
-notice instead; `iter_data` and `filter_data` drop it. A snapshot reads on after 10197 too, and
-no run showed whether TWS still sends its `SnapshotEnd` then; `snapshot_once` bounds the wait.
-
-### 68. `resubscribing` reopens a stream after 1101
-
-TWS sends 1101 ("connectivity restored, data lost") when its link to IB returns and it no longer
-serves the requests opened before the loss. 5.x `Client::resubscribing` did nothing on 1101:
-market data, tick-by-tick, realtime bar and depth streams stayed open with no data and no error.
-
-The wrapper now yields the 1101 as `SubscriptionItem::Notice`, writes the old request's cancel,
-and calls `open` again. 1102 ("data maintained") changes nothing.
-
-```rust,ignore
-// 5.x: watch the notice stream and re-request on 1101
-for notice in client.notice_stream().iter() {
-    if notice.code == 1101 { /* drop the subscription, open it again */ }
-}
-
-// 6.0: the wrapped stream reopens; mark the gap on its notice
-match item {
-    Ok(SubscriptionItem::Notice(n)) if n.code == 1101 => { /* gap: reset book or bar state */ }
-    // ...
-}
-```
-
-The compiler catches none of this. A caller that re-requests a wrapped stream on 1101 itself now
-opens a second request; remove that handling. Streams not wrapped in `resubscribing` still need it.
-
-No 1101 arrived in the outage runs behind these changes, so the reopen follows IB's documentation
-rather than a capture.
