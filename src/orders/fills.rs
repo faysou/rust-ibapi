@@ -39,8 +39,10 @@ pub struct Fill {
     pub commission: Option<CommissionAndFeesReport>,
     /// For a combo fill ([`FillMatcher::add_combo`], or any combo in a reply given to
     /// [`FillMatcher::pair_executions`]), the fills of the combo's legs in the order they joined
-    /// the combo fill: the order of their reports when the legs waited for them. Read
-    /// [`Fill::combo_legs`] for which leg each is. Each leg has its own commission report.
+    /// the combo fill: the order of their reports when the legs waited for them, and, for a
+    /// combo in a reply that [`FillMatcher::add_combo`] did not announce, the order of their
+    /// executions in the reply. Read [`Fill::combo_legs`] for which leg each is. Each leg has its
+    /// own commission report.
     /// `execution` is then the combo-level
     /// execution: security type [`Spread`](crate::contracts::SecurityType::Spread), the combo's
     /// quantity and net price, normally without a commission. When several revisions of a leg execution
@@ -181,6 +183,11 @@ pub struct Unpaired {
     /// completed, and a combo fill of a [`FillMatcher::pair_executions`] reply with a leg whose
     /// report the reply lacks; that leg has no commission.
     pub fills: Vec<Fill>,
+    /// Pending commission reports ([`CommissionAndFeesReport::is_pending`]) that
+    /// [`FillMatcher::pair_executions`] met in the reply, in reply order. The matcher keeps
+    /// nothing for them, so this is the only copy; see [`ReportMatch::Pending`]. Always empty
+    /// from [`FillMatcher::take_expired`].
+    pub pending: Vec<CommissionAndFeesReport>,
 }
 
 /// What [`FillMatcher::push_report`] did with a commission report.
@@ -221,11 +228,16 @@ pub enum ReportMatch {
     /// [`FillMatcher::take_expired`] or because its rule expects no report. The matcher
     /// remembers that it has now seen a report for the execution.
     Late(CommissionAndFeesReport),
-    /// The report's fee is exactly `-1.0` ([`CommissionAndFeesReport::is_pending`]), IB's
-    /// placeholder for a fee not computed yet. The matcher keeps nothing and changes no state:
-    /// the real report pairs when it comes, and if none comes the execution waits for
-    /// [`FillMatcher::take_expired`] as usual. A real rebate of exactly 1.00 cannot be told
-    /// apart, so it waits for the expiry and its execution is handed out without a fee.
+    /// The report's fee is exactly `-1.0` ([`CommissionAndFeesReport::is_pending`]).
+    /// NautilusTrader users report that TWS sends this fee as a placeholder while it has not
+    /// computed the fee, and the real report later; this project's recordings do not show one.
+    ///
+    /// The matcher keeps nothing and changes no state, so this is the only copy of the report
+    /// (a reply returns it in [`Unpaired::pending`]). The real report pairs when it comes. If
+    /// none comes, an execution already pushed waits for [`FillMatcher::take_expired`] as usual.
+    /// A real rebate of exactly 1.00 has the same fee. A caller that treats such a fee as real
+    /// can keep the report with its execution id and attach it when the expiry hands that
+    /// execution out, so the default delay of a 1.00 rebate is one the caller can override.
     Pending(CommissionAndFeesReport),
     /// A report for an execution that already has one: paired, or answered as `Late` before.
     /// Also a report for a superseded combo leg revision (which logs a spec gap when no report
@@ -364,14 +376,20 @@ fn fill_key(execution_id: &str) -> &str {
 ///
 /// # Pending fees
 ///
-/// A report whose fee is exactly `-1.0` ([`CommissionAndFeesReport::is_pending`]) is not paired:
-/// push or reply, the matcher answers [`ReportMatch::Pending`] (in a reply, nothing) and keeps
-/// nothing. Users of NautilusTrader report that TWS sends it while the fee is not computed and
-/// the real report later, which pairs as usual. If no real report comes, the execution waits
-/// for [`take_expired`](Self::take_expired) like any other. This crate has not recorded such a
-/// report on the wire. A real rebate of exactly 1.00 has the same fee, so it is told apart from
-/// a pending one by nothing: it waits for the expiry, and its execution is handed out without
-/// a fee.
+/// A report whose fee is exactly `-1.0` ([`CommissionAndFeesReport::is_pending`]) is not paired.
+/// A push answers [`ReportMatch::Pending`] with the report, and a reply returns it in
+/// [`Unpaired::pending`]. The matcher keeps nothing, so that is the only copy. Users of
+/// NautilusTrader report that TWS sends such a report while the fee is not computed and the real
+/// report later, which pairs as usual. This crate has not recorded one on the wire.
+///
+/// If no real report comes, an execution pushed earlier waits for
+/// [`take_expired`](Self::take_expired) like any other. In a reply, an execution the matcher
+/// has not seen, with only a pending report, goes straight to [`Unpaired::executions`].
+///
+/// A real rebate of exactly 1.00 has the same fee, so nothing tells it from a pending one. A
+/// caller that treats a fee of exactly `-1.0` as real can keep the report with its execution id
+/// and attach it when the expiry hands the execution out. That makes the 1.00-rebate limit a
+/// default the caller can override.
 ///
 /// # Combos
 ///
@@ -927,10 +945,14 @@ impl FillMatcher {
     /// two yourself), [`memory`](Self::memory) dropped the record, or the matcher never
     /// handed it out.
     ///
-    /// A leg of a combo put back after the matcher handed it out with its combo waits alone:
-    /// its report is [`ReportMatch::ComboPending`], and the next [`take_expired`](Self::take_expired)
-    /// hands the leg out by itself, in [`Unpaired::fills`], with its fee. A caller that already
-    /// emitted that leg as part of the combo fill must not emit it again.
+    /// A leg of a combo put back after the matcher handed it out with its combo waits alone
+    /// while the combo is announced ([`add_combo`](Self::add_combo)) and the matcher still
+    /// remembers the announcement: its report is [`ReportMatch::ComboPending`], and the next
+    /// [`take_expired`](Self::take_expired) hands the leg out by itself, in [`Unpaired::fills`],
+    /// with its fee. A leg of a combo assembled from a reply, or whose announcement
+    /// [`memory`](Self::memory) dropped, is a plain execution: its report pairs it alone as
+    /// [`ReportMatch::Paired`]. A caller that already emitted that leg as part of the combo
+    /// fill must not emit it again.
     ///
     /// # Examples
     ///
@@ -990,6 +1012,10 @@ impl FillMatcher {
     /// copies and classifies a later report as [`ReportMatch::Duplicate`] or, for the first
     /// report of an unpaired execution, [`ReportMatch::Late`].
     ///
+    /// A pending report ([`CommissionAndFeesReport::is_pending`]) pairs with nothing and is
+    /// returned in [`Unpaired::pending`]; its execution is paired by a real report in the reply
+    /// or one already waiting, and otherwise comes back in [`Unpaired::executions`].
+    ///
     /// A reply item can pair with an execution or report already waiting from a live stream.
     /// A copy of a waiting item leaves the original waiting for its counterpart. An unpaired
     /// execution is most often a fill whose report TWS has not sent yet. See
@@ -1043,6 +1069,7 @@ impl FillMatcher {
         let mut combo_report_ids: HashSet<String> = HashSet::new();
         let mut fills: Vec<Fill> = Vec::new();
         let mut late: Vec<CommissionAndFeesReport> = Vec::new();
+        let mut pending: Vec<CommissionAndFeesReport> = Vec::new();
         for row in rows {
             match row {
                 Executions::ExecutionData(execution) => {
@@ -1067,7 +1094,8 @@ impl FillMatcher {
                         ReportMatch::ComboPending => {
                             combo_report_ids.insert(execution_id);
                         }
-                        ReportMatch::Duplicate(_) | ReportMatch::Pending(_) => {}
+                        ReportMatch::Pending(report) => pending.push(report),
+                        ReportMatch::Duplicate(_) => {}
                     }
                 }
             }
@@ -1100,6 +1128,7 @@ impl FillMatcher {
                     .any(|(fill, _)| positions.contains_key(&fill.execution.execution.execution_id))
         });
         unpaired.reports.extend(late);
+        unpaired.pending = pending;
         let fills = self.attach_legs(fills, &mut unpaired, &positions);
         (fills, unpaired)
     }

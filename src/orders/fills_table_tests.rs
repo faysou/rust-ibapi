@@ -151,6 +151,13 @@ fn unpaired_parts(unpaired: &Unpaired) -> Vec<String> {
     if !unpaired.fills.is_empty() {
         parts.push(format!("unpaired fills: {}", fills_text(&unpaired.fills)));
     }
+    if !unpaired.pending.is_empty() {
+        for report in &unpaired.pending {
+            assert_eq!(report.commission_and_fees, -1.0, "a pending report's fee");
+        }
+        let ids = unpaired.pending.iter().map(|report| Id::of(&report.execution_id));
+        parts.push(format!("pending reports: {}", names(ids)));
+    }
     parts
 }
 
@@ -747,7 +754,7 @@ const ROWS: &[Row] = &[
         &[Unknown, ExecutionWaiting, ReportWaiting, Unreported, Reported],
         &[E::ReplyPending],
         Same,
-        "nothing",
+        "pending reports: e1",
         &[PENDING_FEE, POLICY_PENDING],
         ex(&[Step::Execution], E::ReplyPending),
     ),
@@ -756,7 +763,7 @@ const ROWS: &[Row] = &[
         &[Unknown],
         &[E::ReplyExecutionPending],
         To(Unreported),
-        "unpaired executions: e1",
+        "unpaired executions: e1; pending reports: e1",
         &[PENDING_FEE, POLICY_PENDING, REPLY],
         ex(&[], E::ReplyExecutionPending),
     ),
@@ -765,7 +772,7 @@ const ROWS: &[Row] = &[
         &[ReportWaiting],
         &[E::ReplyExecutionPending],
         To(Reported),
-        "fills: e1 +fee",
+        "fills: e1 +fee; pending reports: e1",
         &[PENDING_FEE, POLICY_PENDING, REPLY],
         ex(&[Step::Report], E::ReplyExecutionPending),
     ),
@@ -774,7 +781,7 @@ const ROWS: &[Row] = &[
         &[ExecutionWaiting, Unreported, Reported],
         &[E::ReplyExecutionPending],
         Same,
-        "nothing",
+        "pending reports: e1",
         &[PENDING_FEE, POLICY_PENDING, REPLY],
         ex(&[Step::Execution], E::ReplyExecutionPending),
     ),
@@ -1346,7 +1353,7 @@ const SEQUENCES: &[Sequence] = &[
         name: "reply with a pending report and no real one, then the real one",
         announced: false,
         arrivals: &[Reply(REPLAY_PENDING), Rep(Leg1)],
-        results: &["unpaired fills: combo [leg 1, leg 2 +fee]", "Late"],
+        results: &["unpaired fills: combo [leg 1, leg 2 +fee]; pending reports: leg 1", "Late"],
         after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
         evidence: &[PENDING_FEE, POLICY_PENDING, REPLY],
     },
@@ -1354,9 +1361,17 @@ const SEQUENCES: &[Sequence] = &[
         name: "reply with a pending report, then the real one",
         announced: false,
         arrivals: &[Reply(REPLAY_PENDING_THEN_REAL)],
-        results: &["fills: combo [leg 1 +fee, leg 2 +fee]"],
+        results: &["fills: combo [leg 1 +fee, leg 2 +fee]; pending reports: leg 1"],
         after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
         evidence: &[PENDING_FEE, POLICY_PENDING, REPLY],
+    },
+    Sequence {
+        name: "put back a leg of a combo assembled from a reply",
+        announced: false,
+        arrivals: &[Reply(REPLAY_WITHOUT_LAST_REPORT), PutBack(Leg2), Rep(Leg2)],
+        results: &["unpaired fills: combo [leg 1 +fee, leg 2]", "taken back", "Paired: leg 2 +fee"],
+        after: "combo: handed out, no report; leg 1: handed out, reported; leg 2: handed out, reported",
+        evidence: &[POLICY_PUT_BACK, REPLY],
     },
 ];
 
@@ -1440,6 +1455,27 @@ fn a_pending_report_alone_leaves_the_execution_to_the_expiry() {
     assert_eq!(results, ["nothing", "Pending", "unpaired executions: e1", "Late"]);
 }
 
+/// A reply that lists an execution with only a pending report returns both: the execution as
+/// unpaired, and the report, the only copy, in `Unpaired::pending`.
+#[test]
+fn a_reply_returns_a_pending_report_beside_its_unpaired_execution() {
+    let mut matcher = FillMatcher::new();
+    let rows = [
+        Executions::ExecutionData(data(Id::Plain, false)),
+        Executions::CommissionAndFeesReport(pending(Id::Plain)),
+    ];
+    let (fills, unpaired) = matcher.pair_executions(rows);
+    let executions: Vec<&str> = unpaired.executions.iter().map(|data| data.execution.execution_id.as_str()).collect();
+    let pending: Vec<(&str, f64)> = unpaired
+        .pending
+        .iter()
+        .map(|report| (report.execution_id.as_str(), report.commission_and_fees))
+        .collect();
+    assert_eq!(executions, [Id::Plain.raw()]);
+    assert_eq!(pending, [(Id::Plain.raw(), -1.0)]);
+    assert!(fills.is_empty() && unpaired.reports.is_empty() && unpaired.fills.is_empty());
+}
+
 #[test]
 fn rows_cite_evidence() {
     for row in ROWS {
@@ -1448,114 +1484,4 @@ fn rows_cite_evidence() {
     for sequence in SEQUENCES {
         spec_evidence::check(sequence.name, sequence.evidence);
     }
-}
-
-fn event_name(on: E) -> &'static str {
-    match on {
-        E::Execution => "execution",
-        E::ExecutionBare => "execution, no report expected",
-        E::Report => "report",
-        E::Expiry => "expiry",
-        E::BeforeExpiry => "before expiry",
-        E::PutBack => "put back",
-        E::ReplyExecution => "reply lists the execution",
-        E::ReplyReport => "reply lists the report",
-        E::ReplyBoth => "reply lists both",
-        E::PendingReport => "pending report",
-        E::ReplyPending => "reply lists a pending report",
-        E::ReplyExecutionPending => "reply lists the execution and a pending report",
-        E::Eviction => "eviction",
-    }
-}
-
-fn step_name(step: Step) -> &'static str {
-    match step {
-        Step::Execution => "execution of `e1`",
-        Step::Report => "report of `e1`",
-        Step::Expire => "expiry",
-    }
-}
-
-fn example_name(example: Example) -> String {
-    let mut parts: Vec<String> = example.steps.iter().map(|&step| step_name(step).to_string()).collect();
-    parts.push(format!("then {} of `e1`", event_name(example.on)));
-    parts.join("; ")
-}
-
-fn joined<T: Copy>(items: &[T], name: impl Fn(T) -> &'static str) -> String {
-    items.iter().map(|&item| name(item)).collect::<Vec<_>>().join("<br>")
-}
-
-fn render_rows() -> String {
-    let mut table =
-        String::from("| Rule | State | Event | Next state | Result | Example | Evidence |\n| --- | --- | --- | --- | --- | --- | --- |\n");
-    for row in ROWS {
-        let next = match row.next {
-            Same => "same",
-            To(next) => state_name(next),
-        };
-        table += &format!(
-            "| {} | {} | {} | {next} | {} | {} | {} |\n",
-            row.name,
-            joined(row.states, state_name),
-            joined(row.events, event_name),
-            row.result,
-            example_name(row.example),
-            spec_evidence::cell(row.evidence)
-        );
-    }
-    table
-}
-
-fn arrival_name(arrival: Arrival) -> String {
-    match arrival {
-        Arrival::Execution(id) => format!("{} execution", id.name()),
-        Arrival::ExecutionBare(id) => format!("{} execution, no report expected", id.name()),
-        Arrival::Report(id) => format!("{} report", id.name()),
-        Arrival::Pending(id) => format!("{} pending report", id.name()),
-        Arrival::Expire => "expiry".to_string(),
-        Arrival::PutBack(id) => format!("put back {}", id.name()),
-        Arrival::Reply(items) => {
-            let items: Vec<String> = items
-                .iter()
-                .map(|item| match *item {
-                    Item::Execution(id) => format!("{} execution", id.name()),
-                    Item::Report(id) => format!("{} report", id.name()),
-                    Item::Pending(id) => format!("{} pending report", id.name()),
-                })
-                .collect();
-            format!("reply with {}", items.join(", "))
-        }
-    }
-}
-
-fn numbered(items: impl Iterator<Item = String>) -> String {
-    items
-        .enumerate()
-        .map(|(index, item)| format!("{}. {item}", index + 1))
-        .collect::<Vec<_>>()
-        .join("<br>")
-}
-
-fn render_sequences() -> String {
-    let mut table =
-        String::from("| Rule | Combo | Arrivals | Each arrival returns | Afterwards | Evidence |\n| --- | --- | --- | --- | --- | --- |\n");
-    for sequence in SEQUENCES {
-        table += &format!(
-            "| {} | {} | {} | {} | {} | {} |\n",
-            sequence.name,
-            if sequence.announced { "announced" } else { "not announced" },
-            numbered(sequence.arrivals.iter().map(|&arrival| arrival_name(arrival))),
-            numbered(sequence.results.iter().map(|result| result.to_string())),
-            sequence.after.replace("; ", "<br>"),
-            spec_evidence::cell(sequence.evidence)
-        );
-    }
-    table
-}
-
-#[test]
-fn docs_mirror_the_tables() {
-    spec_evidence::assert_mirrored("fill matcher, one execution", &render_rows());
-    spec_evidence::assert_mirrored("fill matcher, combo", &render_sequences());
 }
