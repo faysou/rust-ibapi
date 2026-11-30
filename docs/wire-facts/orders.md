@@ -1235,3 +1235,12 @@ client id.*
 - **Not probed:** a filled order's cancel (needs a trading day); a global cancel of a
   PendingCancel order (the earlier 161 there left the order unchanged); a partly filled order;
   IB Gateway.
+### `Minutes` time in force on a crypto order
+
+*Live 2026-11-25 11:01 UTC, paper TWS, server 223; the account has no crypto trading permission.*
+
+- BTC.USD (`CRYPTO`, PAXOS) BUY 0.01 LMT 1000, `tif` `Minutes`: TWS took the time in force and
+  echoed `Minutes` on the open order, then sent Inactive and 201 for the missing permission. The
+  same order with `tif` DAY drew 201 "The crypto buy order must be Minutes or IOC." instead.
+- `completed_orders` lists the rejected order with `tif` `Minutes`.
+- **Not probed:** the 5-minute cancel of an unfilled `Minutes` order (needs crypto permission).
