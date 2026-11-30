@@ -714,6 +714,8 @@ fn spread_from_legs_rejects_invalid_legs() {
             other => panic!("{name}: expected Validation, got {other:?}"),
         }
     }
+}
+
 #[test]
 fn last_trade_date_time_joins_expiry_date_and_time() {
     use time::macros::datetime;

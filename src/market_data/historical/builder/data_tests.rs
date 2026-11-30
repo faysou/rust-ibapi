@@ -5,7 +5,8 @@ use crate::messages::IncomingMessages;
 use crate::messages::ResponseMessage;
 use crate::stubs::MessageBusStub;
 use crate::testdata::builders::market_data::{
-    historical_data_bar, historical_data_end_response, historical_data_request, historical_data_response, historical_data_update_response, HistoricalDataBarFields,
+    historical_data_bar, historical_data_end_response, historical_data_request, historical_data_response, historical_data_update_response,
+    HistoricalDataBarFields,
 };
 use crate::testdata::builders::ResponseProtoEncoder;
 use crate::Error;
