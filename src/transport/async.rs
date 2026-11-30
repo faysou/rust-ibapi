@@ -9,11 +9,10 @@ pub(crate) use connection_signal::ConnectionSignal;
 /// rather than a socket. Production callers reach it through `AsyncIo`.
 #[cfg(test)]
 pub(crate) use io::read_framed_message;
-pub(crate) use io::AccountAdmission;
 /// The stream traits, for test fixtures that stand in for a socket.
 #[cfg(test)]
 pub(crate) use io::{AsyncIo, AsyncReconnect};
-pub(crate) use io::{AsyncSocket, AsyncStream, Connector};
+pub(crate) use io::{AsyncSocket, AsyncStream, CancelWrite, Connector, WriteAdmission};
 use registry::{Route, SenderHash, SharedChannels, SharedReplySkip};
 pub(crate) use shutdown::ShutdownSignal;
 
@@ -31,6 +30,7 @@ use tokio::task;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
 
+use super::farm_watch::async_impl::FarmWatch;
 use crate::accounts::types::AccountId;
 use crate::client::handshake_state::HandshakeState;
 use crate::client::ids::{OrderId, RequestId, WireId};
@@ -110,6 +110,8 @@ impl ChannelClass {
 pub(crate) struct NoticeBroadcaster {
     /// `None` once closed.
     sender: std::sync::Mutex<Option<broadcast::Sender<NoticeEvent>>>,
+    /// Fed every TWS notice before the fan-out; reset by the bus on a transport drop.
+    pub(crate) farms: FarmWatch,
 }
 
 impl super::common::NoticeSink for NoticeBroadcaster {
@@ -122,6 +124,7 @@ impl NoticeBroadcaster {
     pub(crate) fn new(sender: broadcast::Sender<NoticeEvent>) -> Self {
         Self {
             sender: std::sync::Mutex::new(Some(sender)),
+            farms: FarmWatch::default(),
         }
     }
 
@@ -135,8 +138,12 @@ impl NoticeBroadcaster {
     }
 
     pub(crate) fn broadcast(&self, event: impl Into<NoticeEvent>) {
+        let event = event.into();
+        if let NoticeEvent::Notice(notice) = &event {
+            self.farms.observe(notice);
+        }
         if let Some(sender) = lock(&self.sender).as_ref() {
-            let _ = sender.send(event.into());
+            let _ = sender.send(event);
         }
     }
 
@@ -144,6 +151,7 @@ impl NoticeBroadcaster {
     /// every later subscription on arrival.
     pub(crate) fn close(&self) {
         *lock(&self.sender) = None;
+        self.farms.close();
     }
 }
 
@@ -194,11 +202,12 @@ pub trait AsyncMessageBus: Send + Sync {
         request_id: RequestId,
         message: Vec<u8>,
         bound: Option<BufferBound>,
+        admission: Option<WriteAdmission>,
     ) -> Result<AsyncInternalSubscription, Error>;
 
     /// [`send_request_capped`](Self::send_request_capped) without a cap.
     async fn send_request(&self, request_id: RequestId, message: Vec<u8>) -> Result<AsyncInternalSubscription, Error> {
-        self.send_request_capped(request_id, message, None).await
+        self.send_request_capped(request_id, message, None, None).await
     }
 
     /// [`send_request`](Self::send_request) for `executions`: an order-class
@@ -219,7 +228,7 @@ pub trait AsyncMessageBus: Send + Sync {
         account: &AccountId,
         message: Vec<u8>,
         unsubscribe: Vec<u8>,
-        admission: &AccountAdmission,
+        admission: &WriteAdmission,
     ) -> Result<AsyncInternalSubscription, Error>;
 
     async fn send_message(&self, message: Vec<u8>) -> Result<(), Error>;
@@ -253,6 +262,9 @@ pub trait AsyncMessageBus: Send + Sync {
     /// `deadline` passes first.
     async fn wait_connected(&self, deadline: Option<tokio::time::Instant>) -> Result<(), Error>;
 
+    /// Sleep for `duration`, or until shutdown is requested: then [`Error::Shutdown`].
+    async fn sleep(&self, duration: std::time::Duration) -> Result<(), Error>;
+
     fn is_connected(&self) -> bool;
 
     /// Counts sessions: 0 at connect, bumped each time a reconnect resets
@@ -265,6 +277,10 @@ pub trait AsyncMessageBus: Send + Sync {
     /// cleanup here, so it runs even when the drop is on a thread with no
     /// runtime of its own.
     fn runtime_handle(&self) -> &Handle;
+
+    /// Historical-data farm state from the global notices, which
+    /// `Client::resubscribing` waits on after a 10182.
+    fn farm_watch(&self) -> &super::farm_watch::async_impl::FarmWatch;
 }
 
 /// Internal subscription for async implementation.
@@ -892,7 +908,7 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
     /// handshake writes through `AsyncConnection`, not here.
     async fn write_message(&self, message: &[u8]) -> Result<(), Error> {
         self.throttle(message).await;
-        self.write_now(message).await
+        self.write_now(message, None).await
     }
 
     /// Waits for the rate limiter, if any. Shared-channel paths call this
@@ -908,11 +924,34 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
     /// under the `session` gate. The gate held for write is a reconnect in
     /// progress, whatever the state signal says yet, so the write is refused
     /// as `ensure_connected` would refuse it once the signal catches up.
-    async fn write_now(&self, message: &[u8]) -> Result<(), Error> {
+    async fn write_now(&self, message: &[u8], admission: Option<&WriteAdmission>) -> Result<(), Error> {
+        self.write_in_session(self.session_generation(), message, admission).await
+    }
+
+    async fn write_in_session(&self, generation: u64, message: &[u8], admission: Option<&WriteAdmission>) -> Result<(), Error> {
         let _session = self.session_for_write()?;
-        let _writer = self.outbound_writer.lock().await;
+        let _writer = self.writer_for_admission(admission).await?;
+        self.ensure_write_generation(generation)?;
+        self.connection.write_message(message, admission).await
+    }
+
+    async fn writer_for_admission(&self, admission: Option<&WriteAdmission>) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
+        match admission {
+            Some(admission) => tokio::select! {
+                biased;
+                error = admission.stopped() => Err(error),
+                writer = self.outbound_writer.lock() => Ok(writer),
+            },
+            None => Ok(self.outbound_writer.lock().await),
+        }
+    }
+
+    fn ensure_write_generation(&self, generation: u64) -> Result<(), Error> {
         self.ensure_connected()?;
-        self.connection.write_message(message).await
+        if generation != self.session_generation() {
+            return Err(Error::Reconnecting);
+        }
+        Ok(())
     }
 
     fn session_for_write(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, Error> {
@@ -943,6 +982,7 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
         self.connection.socket.sever();
         self.shared_channels.reset_counts().await;
         self.order_taps.reset();
+        self.connection.notice_broadcaster.farms.reset();
     }
 
     /// Shut down, then release the socket, which retained clients and
@@ -1021,7 +1061,10 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
     /// subscription its id names.
     async fn deliver(&self, id: WireId, item: RoutedItem, sent_to_update_stream: bool) {
         let unrouted = match id {
-            WireId::Request(request_id) => self.requests.deliver(&request_id, item),
+            WireId::Request(request_id) => self.requests.deliver(
+                &request_id,
+                item.with_farm_disconnect_mark(|| self.connection.notice_broadcaster.farms.mark()),
+            ),
             WireId::Order(order_id) => self.deliver_order(order_id, item),
         };
         if let Err(item) = unrouted {
@@ -1220,8 +1263,11 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
         key: fn(K) -> RouteKey,
         message: Vec<u8>,
         class: ChannelClass,
-        bound: Option<BufferBound>,
+        (bound, admission): (Option<BufferBound>, Option<&WriteAdmission>),
     ) -> Result<AsyncInternalSubscription, Error> {
+        if let Some(admission) = admission {
+            admission.ensure_open()?;
+        }
         // Read before the gate: a reset after this read leaves the
         // subscription in the old session, which is where its request went.
         let session = self.session_generation();
@@ -1256,7 +1302,27 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
         // the registration back out on failure rather than leave a channel no
         // reset will clear. `remove_if_same` so a newer registration under the
         // same id survives.
-        if let Err(e) = self.write_message(&message).await {
+        let admitted = match (admission.map(|admission| (admission, admission.deadline())), self.rate_limiter.get()) {
+            (Some((admission, Some(deadline))), Some(limiter)) => tokio::select! {
+                biased;
+                e = admission.stopped() => Err(e),
+                result = limiter.acquire_before(deadline) => result,
+            },
+            (Some((admission, None)), Some(_)) => tokio::select! {
+                biased;
+                e = admission.stopped() => Err(e),
+                () = self.throttle(&message) => Ok(()),
+            },
+            _ => {
+                self.throttle(&message).await;
+                Ok(())
+            }
+        };
+        let send = match admitted {
+            Ok(()) => self.write_in_session(session, &message, admission).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = send {
             routes.remove_if_same(id, &lease_ref);
             return Err(e);
         }
@@ -1294,7 +1360,7 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
         message_type: OutgoingMessages,
         account: Option<&AccountId>,
         message: Vec<u8>,
-        replay: Option<(Vec<u8>, &AccountAdmission)>,
+        replay: Option<(Vec<u8>, &WriteAdmission)>,
     ) -> Result<AsyncInternalSubscription, Error> {
         // See `open_route`.
         let session = self.session_generation();
@@ -1317,27 +1383,21 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
         &self,
         session: u64,
         message: &[u8],
-        replay: Option<&(Vec<u8>, &AccountAdmission)>,
+        replay: Option<&(Vec<u8>, &WriteAdmission)>,
         live: bool,
         started: &AtomicBool,
     ) -> Result<(), Error> {
-        let Ok(_session) = self.session.try_read() else {
-            return Err(self.ended_reason(Error::Reconnecting));
-        };
-        self.ensure_connected()?;
-        if session != self.session_generation() {
-            return Err(Error::Reconnecting);
-        }
+        let _session = self.session_for_write()?;
+        self.ensure_write_generation(session)?;
         if let Some((unsubscribe, admission)) = replay {
-            admission.check()?;
+            admission.ensure_open()?;
             let permit = tokio::select! {
                 biased;
-                () = admission.cancelled() => return Err(Error::Cancelled),
+                error = admission.stopped() => return Err(error),
                 paced = self.throttle_account_request() => paced?,
             };
             if live {
-                self.connection
-                    .write_message_tracked(unsubscribe, &AtomicBool::new(false), Some(admission))
+                self.write_shared_frame(session, unsubscribe, &AtomicBool::new(false), Some(admission))
                     .await?;
                 self.observe_account_write(permit);
                 let mut replay = AccountReplay {
@@ -1345,16 +1405,29 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
                     armed: true,
                 };
                 let permit = self.throttle_account_request().await?;
-                self.connection.write_message_tracked(message, started, None).await?;
+                self.write_shared_frame(session, message, started, None).await?;
                 self.observe_account_write(permit);
                 replay.armed = false;
                 return Ok(());
             }
-            self.connection.write_message_tracked(message, started, Some(admission)).await?;
+            self.write_shared_frame(session, message, started, Some(admission)).await?;
             self.observe_account_write(permit);
             return Ok(());
         }
-        self.connection.write_message_tracked(message, started, None).await
+        self.write_shared_frame(session, message, started, None).await
+    }
+
+    async fn write_shared_frame(
+        &self,
+        generation: u64,
+        message: &[u8],
+        started: &AtomicBool,
+        admission: Option<&WriteAdmission>,
+    ) -> Result<(), Error> {
+        // The account replay holds the session read guard across both frames.
+        let _writer = self.writer_for_admission(admission).await?;
+        self.ensure_write_generation(generation)?;
+        self.connection.write_message_tracked(message, started, admission).await
     }
 
     async fn throttle_account_request(&self) -> Result<tokio::time::Instant, Error> {
@@ -1401,13 +1474,21 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
         request_id: RequestId,
         message: Vec<u8>,
         bound: Option<BufferBound>,
+        admission: Option<WriteAdmission>,
     ) -> Result<AsyncInternalSubscription, Error> {
-        self.open_route(&self.requests, request_id, RouteKey::Request, message, ChannelClass::MarketData, bound)
-            .await
+        self.open_route(
+            &self.requests,
+            request_id,
+            RouteKey::Request,
+            message,
+            ChannelClass::MarketData,
+            (bound, admission.as_ref()),
+        )
+        .await
     }
 
     async fn send_executions_request(&self, request_id: RequestId, message: Vec<u8>) -> Result<AsyncInternalSubscription, Error> {
-        self.open_route(&self.requests, request_id, RouteKey::Request, message, ChannelClass::Order, None)
+        self.open_route(&self.requests, request_id, RouteKey::Request, message, ChannelClass::Order, (None, None))
             .await
     }
 
@@ -1435,7 +1516,7 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
                 self.drain_order_write(id, frames, uncertain);
             },
         )?;
-        self.connection.write_message_tracked(&message, &started).await?;
+        self.connection.write_message_tracked(&message, &started, None).await?;
         if !write.commit() {
             return Err(self.ended_reason(Error::ConnectionReset));
         }
@@ -1455,7 +1536,7 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
         account: &AccountId,
         message: Vec<u8>,
         unsubscribe: Vec<u8>,
-        admission: &AccountAdmission,
+        admission: &WriteAdmission,
     ) -> Result<AsyncInternalSubscription, Error> {
         self.send_shared(
             OutgoingMessages::RequestAccountData,
@@ -1473,13 +1554,13 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
                     Some(message) => {
                         if ticket.message_type == OutgoingMessages::RequestAccountData {
                             let permit = self.throttle_account_request().await?;
-                            self.write_now(&message).await?;
+                            self.write_now(&message, None).await?;
                             self.observe_account_write(permit);
                             return Ok(());
                         } else {
                             self.throttle(&message).await;
                         }
-                        self.write_now(&message).await
+                        self.write_now(&message, None).await
                     }
                     None => Ok(()),
                 }
@@ -1547,12 +1628,24 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
         self.connection_state.wait_connected(deadline).await
     }
 
+    async fn sleep(&self, duration: std::time::Duration) -> Result<(), Error> {
+        self.shutdown.sleep(duration).await;
+        if self.shutdown.is_requested() {
+            return Err(Error::Shutdown);
+        }
+        Ok(())
+    }
+
     fn is_connected(&self) -> bool {
         self.connection_state.is_connected() && !self.shutdown.is_requested()
     }
 
     fn session_generation(&self) -> u64 {
         self.session_generation.load(Ordering::Acquire)
+    }
+
+    fn farm_watch(&self) -> &super::farm_watch::async_impl::FarmWatch {
+        &self.connection.notice_broadcaster.farms
     }
 
     fn runtime_handle(&self) -> &Handle {

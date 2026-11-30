@@ -23,6 +23,7 @@ use super::common::{
     lock, log_orphan, order_has_lease, read_lock, record_commission, report_unroutable_frame, validate_frame_length, write_lock, Lease, LeaseRef,
     LiveExecutions, OrderFrame, OrderWrites,
 };
+use super::farm_watch::sync_impl::FarmWatch;
 use super::order_taps::{NewTap, OrderTaps};
 use super::rate_limiter::RateLimiter;
 use super::raw_capture::RawFrameTap;
@@ -333,6 +334,8 @@ impl SharedChannels {
 pub(crate) struct NoticeBroadcaster {
     /// `None` once closed.
     senders: Mutex<Option<Vec<Sender<NoticeEvent>>>>,
+    /// Fed every TWS notice before the fan-out; reset by the bus on a transport drop.
+    pub(crate) farms: FarmWatch,
 }
 
 impl super::common::NoticeSink for NoticeBroadcaster {
@@ -345,6 +348,7 @@ impl NoticeBroadcaster {
     pub(crate) fn new() -> Self {
         Self {
             senders: Mutex::new(Some(Vec::new())),
+            farms: FarmWatch::default(),
         }
     }
 
@@ -360,6 +364,9 @@ impl NoticeBroadcaster {
 
     pub(crate) fn broadcast(&self, event: impl Into<NoticeEvent>) {
         let event = event.into();
+        if let NoticeEvent::Notice(notice) = &event {
+            self.farms.observe(notice);
+        }
         if let Some(senders) = lock(&self.senders).as_mut() {
             senders.retain(|s| {
                 let sent = s.send(event.clone()).is_ok();
@@ -375,6 +382,7 @@ impl NoticeBroadcaster {
     /// every later subscription on arrival.
     pub(crate) fn close(&self) {
         *lock(&self.senders) = None;
+        self.farms.close();
     }
 }
 
@@ -541,7 +549,7 @@ impl<S: Stream> TcpMessageBus<S> {
     /// handshake writes through `Connection`, not here.
     fn write_message(&self, message: &[u8]) -> Result<(), Error> {
         self.throttle(message);
-        self.write_now(message)
+        self.write_now(message, None)
     }
 
     /// Waits for the rate limiter, if any. Shared-channel paths call this
@@ -557,11 +565,23 @@ impl<S: Stream> TcpMessageBus<S> {
     /// under the `session` gate. The gate held for write is a reconnect in
     /// progress, whatever the state signal says yet, so the write is refused
     /// as `ensure_connected` would refuse it once the signal catches up.
-    fn write_now(&self, message: &[u8]) -> Result<(), Error> {
+    fn write_now(&self, message: &[u8], deadline: Option<Instant>) -> Result<(), Error> {
+        self.write_in_session(self.session_generation(), message, deadline)
+    }
+
+    fn write_in_session(&self, generation: u64, message: &[u8], deadline: Option<Instant>) -> Result<(), Error> {
         let _session = self.session_for_write()?;
         let _writer = lock(&self.outbound_writer);
+        self.ensure_write_generation(generation)?;
+        self.connection.write_message(message, deadline)
+    }
+
+    fn ensure_write_generation(&self, generation: u64) -> Result<(), Error> {
         self.ensure_connected()?;
-        self.connection.write_message(message)
+        if generation != self.session_generation() {
+            return Err(Error::Reconnecting);
+        }
+        Ok(())
     }
 
     fn session_for_write(&self) -> Result<RwLockReadGuard<'_, ()>, Error> {
@@ -585,12 +605,15 @@ impl<S: Stream> TcpMessageBus<S> {
         self.requests.fail_all(|| Error::ConnectionReset.into());
         self.orders.fail_all(|| Error::ConnectionReset.into());
         self.shared_channels.fail_all(|| Error::ConnectionReset.into());
+        // Shared writes can hold the count lock until the socket write returns.
+        self.connection.socket.sever();
         self.shared_channels.reset_counts();
         // Aliases of the routes just failed.
         self.executions.clear();
         self.executions_requested.clear();
         self.live_executions.clear();
         self.order_taps.reset();
+        self.connection.notice_broadcaster.farms.reset();
     }
 
     // The three cleanup handlers below remove a registration only when it
@@ -661,7 +684,6 @@ impl<S: Stream> TcpMessageBus<S> {
                 // Fail every registered channel before reconnecting, not
                 // after: nothing they wait for can arrive on the dead
                 // session, and the reconnect can run for minutes.
-                self.connection.socket.sever();
                 self.reset();
 
                 // Waits out writes whose state check passed before the flip
@@ -838,7 +860,10 @@ impl<S: Stream> TcpMessageBus<S> {
     /// subscription its id names.
     fn deliver(&self, id: WireId, item: RoutedItem, sent_to_update_stream: bool) {
         let unrouted = match id {
-            WireId::Request(request_id) => self.requests.deliver(&request_id, item),
+            WireId::Request(request_id) => self.requests.deliver(
+                &request_id,
+                item.with_farm_disconnect_mark(|| self.connection.notice_broadcaster.farms.mark()),
+            ),
             WireId::Order(order_id) => self.deliver_order(order_id, item),
         };
         if let Err(item) = unrouted {
@@ -988,7 +1013,16 @@ impl<S: Stream> TcpMessageBus<S> {
 
     /// Register `request_id`'s channel, optionally with an unread-item cap,
     /// then write the request.
-    fn open_request(&self, request_id: RequestId, message: &[u8], bound: Option<BufferBound>) -> Result<InternalSubscription, Error> {
+    fn open_request(
+        &self,
+        request_id: RequestId,
+        message: &[u8],
+        bound: Option<BufferBound>,
+        deadline: Option<Instant>,
+    ) -> Result<InternalSubscription, Error> {
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            return Err(Error::Timeout);
+        }
         // Read before the gate: a reset after this read leaves the
         // subscription in the old session, which is where its request went.
         let session = self.session_generation();
@@ -1007,7 +1041,15 @@ impl<S: Stream> TcpMessageBus<S> {
         // the registration back out on failure rather than leave a channel no
         // reset will clear. `remove_if_same` so a newer registration under the
         // same id survives.
-        if let Err(e) = self.write_message(message) {
+        let send = match (deadline, self.rate_limiter.get()) {
+            (Some(deadline), Some(limiter)) => limiter.acquire_blocking_before(deadline),
+            _ => {
+                self.throttle(message);
+                Ok(())
+            }
+        }
+        .and_then(|()| self.write_in_session(session, message, deadline));
+        if let Err(e) = send {
             self.requests.remove_if_same(request_id, &lease_ref);
             return Err(e);
         }
@@ -1131,7 +1173,7 @@ impl<S: Stream> TcpMessageBus<S> {
             if let Some(unsubscribe) = unsubscribe {
                 return self.write_account_request(session, message, live.then_some(unsubscribe));
             }
-            self.write_now(message)
+            self.write_in_session(session, message, None)
         };
         let ticket = self
             .shared_channels
@@ -1152,31 +1194,26 @@ impl<S: Stream> TcpMessageBus<S> {
     }
 
     fn write_account_request(&self, session: u64, message: &[u8], unsubscribe: Option<&[u8]>) -> Result<(), Error> {
-        let _session = match self.session.try_read() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return Err(self.ended_reason(Error::Reconnecting)),
-        };
-        self.ensure_connected()?;
-        if session != self.session_generation() {
-            return Err(Error::Reconnecting);
-        }
+        let _session = self.session_for_write()?;
+        self.ensure_write_generation(session)?;
         let permit = self.throttle_account_request()?;
         if let Some(unsubscribe) = unsubscribe {
-            self.write_account_frame(unsubscribe, permit)?;
+            self.write_account_frame(session, unsubscribe, permit)?;
             let result = self
                 .throttle_account_request()
-                .and_then(|permit| self.write_account_frame(message, permit));
+                .and_then(|permit| self.write_account_frame(session, message, permit));
             if result.is_err() {
                 self.connection.socket.sever();
             }
             return result;
         }
-        self.write_account_frame(message, permit)
+        self.write_account_frame(session, message, permit)
     }
 
-    fn write_account_frame(&self, message: &[u8], permit: Instant) -> Result<(), Error> {
-        self.connection.write_message(message)?;
+    fn write_account_frame(&self, generation: u64, message: &[u8], permit: Instant) -> Result<(), Error> {
+        let _writer = lock(&self.outbound_writer);
+        self.ensure_write_generation(generation)?;
+        self.connection.write_message(message, None)?;
         if let Some(limiter) = self.rate_limiter.get() {
             limiter.observe_account_write(permit, Instant::now());
         }
@@ -1196,8 +1233,14 @@ impl<S: Stream> TcpMessageBus<S> {
 }
 
 impl<S: Stream> MessageBus for TcpMessageBus<S> {
-    fn send_request_capped(&self, request_id: RequestId, message: &[u8], bound: Option<BufferBound>) -> Result<InternalSubscription, Error> {
-        self.open_request(request_id, message, bound)
+    fn send_request_capped(
+        &self,
+        request_id: RequestId,
+        message: &[u8],
+        bound: Option<BufferBound>,
+        deadline: Option<Instant>,
+    ) -> Result<InternalSubscription, Error> {
+        self.open_request(request_id, message, bound, deadline)
     }
 
     fn send_order_request(&self, order_id: OrderId, message: &[u8]) -> Result<InternalSubscription, Error> {
@@ -1222,7 +1265,7 @@ impl<S: Stream> MessageBus for TcpMessageBus<S> {
                 self.drain_order_write(id, frames, false);
             },
         )?;
-        self.connection.write_message(message)?;
+        self.connection.write_message(message, None)?;
         if !write.commit() {
             return Err(self.ended_reason(Error::ConnectionReset));
         }
@@ -1294,7 +1337,7 @@ impl<S: Stream> MessageBus for TcpMessageBus<S> {
             };
             if ticket.message_type == OutgoingMessages::RequestAccountData {
                 let permit = self.throttle_account_request()?;
-                self.write_now(message)?;
+                self.write_now(message, None)?;
                 if let Some(limiter) = self.rate_limiter.get() {
                     limiter.observe_account_write(permit, Instant::now());
                 }
@@ -1302,7 +1345,7 @@ impl<S: Stream> MessageBus for TcpMessageBus<S> {
             } else {
                 self.throttle(message);
             }
-            self.write_now(message)
+            self.write_now(message, None)
         })
     }
 
@@ -1319,12 +1362,24 @@ impl<S: Stream> MessageBus for TcpMessageBus<S> {
         self.connection_state.wait_connected(deadline)
     }
 
+    fn sleep(&self, duration: std::time::Duration) -> Result<(), Error> {
+        self.shutdown.wait_timeout(duration);
+        if self.is_shutting_down() {
+            return Err(Error::Shutdown);
+        }
+        Ok(())
+    }
+
     fn is_connected(&self) -> bool {
         self.connection_state.is_connected() && !self.is_shutting_down()
     }
 
     fn session_generation(&self) -> u64 {
         self.session_generation.load(Ordering::Acquire)
+    }
+
+    fn farm_watch(&self) -> &FarmWatch {
+        &self.connection.notice_broadcaster.farms
     }
 }
 
@@ -1848,8 +1903,11 @@ impl Io for TcpSocket {
         read_message(&mut *reader, &self.tap).map_err(|err| self.closed_or(err))
     }
 
-    fn write_all(&self, buf: &[u8]) -> Result<(), Error> {
+    fn write_all(&self, buf: &[u8], deadline: Option<Instant>) -> Result<(), Error> {
         let mut writer = lock(&self.writer);
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            return Err(Error::Timeout);
+        }
         writer.write_all(buf).map_err(|err| self.closed_or(err.into()))
     }
 
@@ -1869,7 +1927,7 @@ impl Io for TcpSocket {
 
 pub(crate) trait Io {
     fn read_message(&self) -> Result<Vec<u8>, Error>;
-    fn write_all(&self, buf: &[u8]) -> Result<(), Error>;
+    fn write_all(&self, buf: &[u8], deadline: Option<Instant>) -> Result<(), Error>;
     /// Release the physical stream, even while owners still hold it: pending
     /// and later reads and writes fail with [`Error::Shutdown`], and
     /// `reconnect` refuses. Idempotent. Twin of `AsyncIo::close`.

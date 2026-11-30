@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use log::warn;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{watch, Mutex, MutexGuard};
+use tokio::time::{sleep_until, Instant};
 
 use crate::connection::common::Endpoint;
 use crate::errors::Error;
@@ -23,38 +24,66 @@ use crate::transport::common::validate_frame_length;
 use crate::transport::r#async::ShutdownSignal;
 use crate::transport::raw_capture::RawFrameTap;
 
-/// The caller can abandon the account operation until its first byte.
-pub(crate) struct AccountAdmission(watch::Receiver<bool>);
+/// The caller can abandon the operation before the writer accepts its first byte.
+pub(crate) struct WriteAdmission {
+    deadline: Option<Instant>,
+    cancelled: watch::Receiver<bool>,
+}
 
-pub(crate) struct AbandonAccountWrite(watch::Sender<bool>);
+pub(crate) struct CancelWrite(watch::Sender<bool>);
 
-impl Drop for AbandonAccountWrite {
+impl Drop for CancelWrite {
     fn drop(&mut self) {
         self.0.send_replace(true);
     }
 }
 
-impl AccountAdmission {
-    pub(crate) fn new() -> (Self, AbandonAccountWrite) {
-        let (caller, receiver) = watch::channel(false);
-        (Self(receiver), AbandonAccountWrite(caller))
+impl WriteAdmission {
+    pub(crate) fn new(deadline: Instant) -> (Self, CancelWrite) {
+        Self::with_deadline(Some(deadline))
     }
 
-    pub(super) async fn cancelled(&self) {
-        let mut receiver = self.0.clone();
-        let _ = receiver.wait_for(|abandoned| *abandoned).await;
+    pub(crate) fn without_deadline() -> (Self, CancelWrite) {
+        Self::with_deadline(None)
     }
 
-    pub(crate) fn check(&self) -> Result<(), Error> {
+    fn with_deadline(deadline: Option<Instant>) -> (Self, CancelWrite) {
+        let (cancel, cancelled) = watch::channel(false);
+        (Self { deadline, cancelled }, CancelWrite(cancel))
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    pub(crate) fn ensure_open(&self) -> Result<(), Error> {
         self.open().map(drop)
     }
 
+    pub(super) async fn stopped(&self) -> Error {
+        let mut cancelled = self.cancelled.clone();
+        let deadline = async {
+            match self.deadline {
+                Some(deadline) => sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = deadline => Error::Timeout,
+            _ = cancelled.wait_for(|cancelled| *cancelled) => Error::Cancelled,
+        }
+    }
+
     fn open(&self) -> Result<watch::Ref<'_, bool>, Error> {
-        let guard = self.0.borrow();
-        if *guard {
+        let cancelled = self.cancelled.borrow();
+        if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Error::Timeout);
+        }
+        if *cancelled {
             return Err(Error::Cancelled);
         }
-        Ok(guard)
+        Ok(cancelled)
     }
 }
 
@@ -65,12 +94,12 @@ pub(crate) trait AsyncIo {
     /// nothing. An unfinished write that handed any bytes to the writer
     /// breaks the connection, including an unfinished flush. A buffered
     /// writer may have sent only part of the frame to its peer.
-    async fn write_all(&self, buf: &[u8]) -> Result<(), Error>;
-    async fn write_all_tracked(&self, buf: &[u8], started: &AtomicBool, admission: Option<&AccountAdmission>) -> Result<(), Error> {
+    async fn write_all(&self, buf: &[u8], admission: Option<&WriteAdmission>) -> Result<(), Error>;
+    async fn write_all_tracked(&self, buf: &[u8], started: &AtomicBool, admission: Option<&WriteAdmission>) -> Result<(), Error> {
         if let Some(admission) = admission {
-            admission.check()?;
+            admission.ensure_open()?;
         }
-        self.write_all(buf).await?;
+        self.write_all(buf, admission).await?;
         started.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -335,19 +364,18 @@ impl AsyncIo for AsyncSocket {
         }
     }
 
-    async fn write_all(&self, buf: &[u8]) -> Result<(), Error> {
-        self.write_all_tracked(buf, &AtomicBool::new(false), None).await
+    async fn write_all(&self, buf: &[u8], admission: Option<&WriteAdmission>) -> Result<(), Error> {
+        self.write_all_tracked(buf, &AtomicBool::new(false), admission).await
     }
 
-    async fn write_all_tracked(&self, buf: &[u8], started: &AtomicBool, admission: Option<&AccountAdmission>) -> Result<(), Error> {
-        let mut writer = if let Some(admission) = admission {
-            tokio::select! {
+    async fn write_all_tracked(&self, buf: &[u8], started: &AtomicBool, admission: Option<&WriteAdmission>) -> Result<(), Error> {
+        let mut writer = match admission {
+            Some(admission) => tokio::select! {
                 biased;
-                () = admission.cancelled() => return Err(Error::Cancelled),
+                e = admission.stopped() => return Err(e),
                 writer = self.writer.lock() => writer,
-            }
-        } else {
-            self.writer.lock().await
+            },
+            None => self.writer.lock().await,
         };
         let writer = self.open_half(&mut writer)?;
         // Declared after `writer`, so it drops first: a break lands while the
@@ -367,18 +395,23 @@ impl AsyncIo for AsyncSocket {
             err = self.interrupted() => Err(err),
             result = async {
                 if let Some(admission) = admission {
-                    let first_write = writer.write_buf(&mut progress.remaining);
-                    tokio::pin!(first_write);
-                    let written = tokio::select! {
-                        biased;
-                        () = admission.cancelled() => return Err(Error::Cancelled),
-                        result = poll_fn(|cx| {
-                            let _caller = admission.open()?;
-                            first_write.as_mut().poll(cx).map_err(Error::from)
-                        }) => result?,
-                    };
-                    if written == 0 {
-                        return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                    admission.ensure_open()?;
+                    if !progress.remaining.is_empty() {
+                        let first_write = writer.write_buf(&mut progress.remaining);
+                        tokio::pin!(first_write);
+                        // Coordinate with caller drop for a single poll only. Once a byte
+                        // is accepted, the send owns the frame through the remaining writes.
+                        let written = tokio::select! {
+                            biased;
+                            e = admission.stopped() => return Err(e),
+                            result = poll_fn(|cx| {
+                                let _open = admission.open()?;
+                                first_write.as_mut().poll(cx).map_err(Error::from)
+                            }) => result?,
+                        };
+                        if written == 0 {
+                            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                        }
                     }
                 }
                 writer.write_all_buf(&mut progress.remaining).await?;
