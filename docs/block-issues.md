@@ -11,6 +11,7 @@ links from commits, PRs and code comments still lead somewhere.
 - [HistoricalDataEnd timestamp renderings](#historicaldataend-timestamp-renderings-904) (#904): needs a raw capture of a new rendering
 - [Preset attached orders: child lifecycle](#preset-attached-orders-child-lifecycle-905) (#905): needs order presets defined on the paper account
 - [State machines: open assumptions](#state-machines-open-assumptions): needs live runs of the probes below
+- [Overlapping replies during an internet outage](#overlapping-replies-during-an-internet-outage): needs live runs of the probes below
 
 ## HistoricalDataEnd timestamp renderings (#904)
 
@@ -88,3 +89,25 @@ here. When a probe runs, record the wire fact, point the rows at its heading, an
   ([cancel from a new connection](wire-facts/orders.md#cancel-from-a-new-connection-of-an-order-finished-on-an-earlier-one)).
   Also cancel a working order from another client id: 10147, as for a held order?
 - **When:** needs FX open.
+## Overlapping replies during an internet outage
+
+**Unblocked by:** a live run of each probe below, recorded in `docs/wire-facts/`.
+
+### Two positions requests outstanding at once during an outage
+
+- **Assumes:** one 2151 for each request
+  ([A positions request during an internet outage gets 2151, then nothing](wire-facts/accounts.md#a-positions-request-during-an-internet-outage-gets-2151-then-nothing)).
+  Two requests sent one after the other each drew their own 2151; two outstanding at once have
+  not been tried.
+- **Run on paper TWS:** after the 1100, write two `reqPositions` back to back, one of them from a
+  subscription dropped at once, and count the 2151s and how long each request waits.
+- **When:** needs an outage; a weekend is fine.
+
+### A held order-list reply and the reply to a later request
+
+- **Assumes:** replies sharing an end marker come in the order the requests were sent
+  ([Overlapping open-order requests](wire-facts/orders.md#overlapping-open-order-requests)).
+- **Run on paper TWS:** send `reqOpenOrders` 1 s after the 1100 and a second one 30 s later, both
+  held, and record which reply arrives first. Change a resting order between the two to see
+  whether a held reply lists the orders as they were when it was sent or when it was answered.
+- **When:** needs an outage; a weekend is fine.

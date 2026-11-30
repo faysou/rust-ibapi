@@ -941,18 +941,28 @@ fn order_id_correlation_with_interleaved_responses() -> Result<(), Error> {
     Ok(())
 }
 
-/// Shared-channel fan-out: `RequestOpenOrders`, `RequestAllOpenOrders`, and
-/// `RequestAutoOpenOrders` all map to `[OpenOrder, OrderStatus, OpenOrderEnd]`
-/// in `CHANNEL_MAPPINGS`. The `OrderAndShared` strategy in `process_orders`
-/// fans every `OpenOrder` out to each shared subscriber, with or without an
-/// order id.
+/// Shared-channel fan-out: `RequestOpenOrders` and `RequestAllOpenOrders` map
+/// to `[OpenOrder, OrderStatus, OpenOrderEnd]` in `CHANNEL_MAPPINGS`,
+/// `RequestAutoOpenOrders` to `[OpenOrder, OrderStatus]`. The `OrderAndShared`
+/// strategy in `process_orders` fans every `OpenOrder` out to each shared
+/// subscriber, with or without an order id, once none is passing over an
+/// earlier request's reply.
 #[test]
 fn shared_channel_fan_out_for_open_orders() -> Result<(), Error> {
+    use crate::messages::IncomingMessages as M;
     let (stream, bus) = make_bus();
 
     let sub_open = bus.send_shared_request(OutgoingMessages::RequestOpenOrders, &[])?;
     let sub_all = bus.send_shared_request(OutgoingMessages::RequestAllOpenOrders, &[])?;
     let sub_auto = bus.send_shared_request(OutgoingMessages::RequestAutoOpenOrders, &[])?;
+
+    // The end of the open-orders reply, which `sub_all` passes over.
+    stream.push_inbound(binary_proto(M::OpenOrderEnd as i32, &crate::proto::OpenOrdersEnd {}));
+    bus.dispatch()?;
+    let msg = sub_open.next_timeout(TICK).expect("sub_open got no end")?;
+    assert_eq!(msg.message_type(), M::OpenOrderEnd);
+    assert!(sub_all.try_next_routed().is_none(), "sub_all read the open-orders reply");
+    assert!(sub_auto.try_next_routed().is_none(), "sub_auto read another request's end marker");
 
     for order_id in [Some(42), None] {
         stream.push_inbound(binary_proto(
@@ -1166,6 +1176,7 @@ fn cancel_shared_subscription_writes_through() -> Result<(), Error> {
     let ticket = SharedTicket {
         message_type: OutgoingMessages::RequestCurrentTime,
         generation: 0,
+        reply: None,
     };
     mb.cancel_shared_subscription(ticket, Some(b"cancel-bytes"))?;
 
@@ -1176,15 +1187,20 @@ fn cancel_shared_subscription_writes_through() -> Result<(), Error> {
 
 /// Number of length-prefixed frames in `captured` whose payload is `payload`.
 fn count_frames(captured: &[u8], payload: &[u8]) -> usize {
+    frame_payloads(captured).into_iter().filter(|frame| *frame == payload).count()
+}
+
+/// The payloads of the length-prefixed frames in `captured`, in write order.
+fn frame_payloads(captured: &[u8]) -> Vec<&[u8]> {
     let mut rest = captured;
-    let mut count = 0;
+    let mut frames = Vec::new();
     while rest.len() >= 4 {
         let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
         let (frame, tail) = rest[4..].split_at(len);
-        count += usize::from(frame == payload);
+        frames.push(frame);
         rest = tail;
     }
-    count
+    frames
 }
 
 /// TWS keeps one positions stream per client (`CancelPositions` carries no id),
@@ -1208,11 +1224,14 @@ fn shared_subscription_cancel_waits_for_last_subscriber() -> Result<(), Error> {
     drop(first);
     assert_eq!(cancels_written(), 0, "cancel written while a subscription is still live");
 
-    stream.push_inbound(binary_proto(
-        crate::messages::IncomingMessages::PositionEnd as i32,
-        &crate::proto::PositionEnd {},
-    ));
-    bus.dispatch()?;
+    // TWS answers each request: the survivor passes over the first reply.
+    for _ in 0..2 {
+        stream.push_inbound(binary_proto(
+            crate::messages::IncomingMessages::PositionEnd as i32,
+            &crate::proto::PositionEnd {},
+        ));
+        bus.dispatch()?;
+    }
     let item = second.next_timeout(TICK).expect("survivor received nothing")?;
     assert!(matches!(item, SubscriptionItem::Data(PositionUpdate::PositionEnd)), "got: {item:?}");
 
@@ -1310,8 +1329,12 @@ fn account_updates_request(name: &str) -> Vec<u8> {
     format!("account-updates {name}").into_bytes()
 }
 
+fn account_updates_unsubscribe(name: &str) -> Vec<u8> {
+    format!("account-updates off {name}").into_bytes()
+}
+
 fn account_updates_subscription(bus: &Arc<TcpMessageBus<MemoryStream>>, name: &str) -> Result<AccountUpdatesSubscription, Error> {
-    let internal = bus.send_account_updates_request(&account(name), &account_updates_request(name))?;
+    let internal = bus.send_account_updates_request(&account(name), &account_updates_request(name), &account_updates_unsubscribe(name))?;
     Ok(wrap_subscription(bus.clone(), internal))
 }
 
@@ -1323,11 +1346,13 @@ fn account_updates_cancel() -> Vec<u8> {
 }
 
 fn account_updates_slot(bus: &TcpMessageBus<MemoryStream>) -> Option<crate::accounts::types::AccountId> {
-    bus.shared_channels.counts.lock().unwrap().account_updates().cloned()
+    bus.shared_channels.account_counts.lock().unwrap().account_updates().cloned()
 }
 
-/// The same account again shares the one TWS stream: both requests go out,
-/// and only the last drop cancels and frees the slot.
+/// The same account again shares the one TWS stream, and only the last drop
+/// cancels and frees the slot. TWS answers a repeated subscribe with nothing,
+/// so the second goes out as unsubscribe then subscribe, which TWS answers
+/// with the full dump.
 #[test]
 fn account_updates_same_account_shares() -> Result<(), Error> {
     let (stream, bus) = make_bus();
@@ -1335,8 +1360,16 @@ fn account_updates_same_account_shares() -> Result<(), Error> {
 
     let first = account_updates_subscription(&bus, "DU1")?;
     let second = account_updates_subscription(&bus, "DU1")?;
-    assert_eq!(count_frames(&stream.captured(), &account_updates_request("DU1")), 2);
-    assert_eq!(bus.shared_channels.counts.lock().unwrap().live(OutgoingMessages::RequestAccountData), 2);
+    let (on, off) = (account_updates_request("DU1"), account_updates_unsubscribe("DU1"));
+    assert_eq!(frame_payloads(&stream.captured()), [&on[..], &off[..], &on[..]]);
+    assert_eq!(
+        bus.shared_channels
+            .account_counts
+            .lock()
+            .unwrap()
+            .live(OutgoingMessages::RequestAccountData),
+        2
+    );
 
     drop(first);
     assert_eq!(
@@ -1352,6 +1385,142 @@ fn account_updates_same_account_shares() -> Result<(), Error> {
     Ok(())
 }
 
+/// The dump TWS sends after the second subscription's resubscribe reaches
+/// both subscriptions, so the second caller gets the initial values and the
+/// end marker too. A second subscription made before the first dump ends
+/// passes over that dump and reads its own whole one, not the first one's
+/// tail.
+#[test]
+fn account_updates_second_subscription_reads_the_dump() -> Result<(), Error> {
+    use crate::transport::tests::{account_update_dump, account_update_value};
+
+    let (stream, bus) = make_bus();
+    let first = account_updates_subscription(&bus, "DU1")?;
+    let second = account_updates_subscription(&bus, "DU1")?;
+    // TWS answers the first subscribe and the second's resubscribe with a
+    // dump each, in the order sent; the second request went out before the
+    // first dump arrived.
+    for frame in account_update_dump("100000").into_iter().chain(account_update_dump("100001")) {
+        stream.push_inbound(frame);
+        bus.dispatch()?;
+    }
+
+    let read = |subscription: &AccountUpdatesSubscription, count| -> Vec<Option<String>> {
+        (0..count)
+            .map(|_| account_update_value(subscription.next_timeout(TICK).expect("dump cut short").unwrap()))
+            .collect()
+    };
+    assert_eq!(read(&first, 4), [Some("100000".to_string()), None, Some("100001".to_string()), None]);
+    assert_eq!(read(&second, 2), [Some("100001".to_string()), None]);
+    assert!(second.try_next().is_none(), "the second caller read past its dump");
+    Ok(())
+}
+
+#[test]
+fn account_updates_last_cancel_refuses_until_every_abandoned_end() -> Result<(), Error> {
+    use crate::transport::tests::{account_update_dump, account_update_value};
+
+    let (stream, bus) = make_bus();
+    let first = account_updates_subscription(&bus, "DU1")?;
+    let second = account_updates_subscription(&bus, "DU1")?;
+    drop(first);
+    drop(second);
+
+    let refused = account_updates_subscription(&bus, "DU1");
+    assert!(matches!(refused, Err(Error::AlreadySubscribed)));
+    for frame in account_update_dump("100000") {
+        stream.push_inbound(frame);
+        bus.dispatch()?;
+    }
+    let refused = account_updates_subscription(&bus, "DU2");
+    assert!(matches!(refused, Err(Error::AlreadySubscribed)));
+    assert_eq!(count_frames(&stream.captured(), &account_updates_request("DU1")), 2);
+    assert_eq!(count_frames(&stream.captured(), &account_updates_request("DU2")), 0);
+
+    for frame in account_update_dump("100001")
+        .into_iter()
+        .chain([error_frame(-1, 2100, "API client has been unsubscribed from account data.")])
+    {
+        stream.push_inbound(frame);
+        bus.dispatch()?;
+    }
+
+    let replacement = account_updates_subscription(&bus, "DU1")?;
+    for frame in account_update_dump("100002") {
+        stream.push_inbound(frame);
+        bus.dispatch()?;
+    }
+
+    assert_eq!(count_frames(&stream.captured(), &account_updates_cancel()), 1);
+    assert_eq!(count_frames(&stream.captured(), &account_updates_request("DU1")), 3);
+    let reply = std::iter::from_fn(|| replacement.try_next()).collect::<Result<Vec<_>, _>>()?;
+    let reply: Vec<_> = reply.into_iter().map(account_update_value).collect();
+    assert_eq!(reply, [Some("100002".to_string()), None]);
+    Ok(())
+}
+
+#[test]
+fn account_updates_abandoned_reply_without_end_is_cleared_by_reset() -> Result<(), Error> {
+    use crate::transport::tests::{account_update_dump, account_update_value};
+
+    let (stream, bus) = make_bus();
+    let original = account_updates_subscription(&bus, "DU1")?;
+    drop(original);
+
+    let refused = account_updates_subscription(&bus, "DU1");
+    assert!(matches!(refused, Err(Error::AlreadySubscribed)));
+    assert_eq!(count_frames(&stream.captured(), &account_updates_request("DU1")), 1);
+
+    bus.reset();
+    let replacement = account_updates_subscription(&bus, "DU1")?;
+    for frame in account_update_dump("100001") {
+        stream.push_inbound(frame);
+        bus.dispatch()?;
+    }
+    assert_eq!(count_frames(&stream.captured(), &account_updates_request("DU1")), 2);
+    let reply = std::iter::from_fn(|| replacement.try_next()).collect::<Result<Vec<_>, _>>()?;
+    let reply: Vec<_> = reply.into_iter().map(account_update_value).collect();
+    assert_eq!(reply, [Some("100001".to_string()), None]);
+    Ok(())
+}
+
+#[test]
+fn account_updates_reopen_during_last_cancel_refuses_abandoned_reply() -> Result<(), Error> {
+    let (stream, bus) = make_bus();
+    let original = bus.send_account_updates_request(&account("DU1"), &account_updates_request("DU1"), &account_updates_unsubscribe("DU1"))?;
+    let ticket = original.shared.expect("account updates use the shared channel");
+    let channels = &bus.shared_channels;
+    let deadline = Duration::from_secs(5);
+
+    std::thread::scope(|scope| -> Result<(), Error> {
+        let (closing, close_started) = std::sync::mpsc::channel();
+        let (finish_close, can_close) = std::sync::mpsc::channel();
+        let cancel = scope.spawn(move || {
+            channels.unsubscribe(ticket, || {
+                closing.send(()).unwrap();
+                can_close.recv_timeout(deadline).unwrap();
+                Ok(())
+            })
+        });
+        close_started.recv_timeout(deadline).unwrap();
+        let (starting, reopen_started) = std::sync::mpsc::channel();
+        let bus = &bus;
+        let reopen = scope.spawn(move || {
+            starting.send(()).unwrap();
+            account_updates_subscription(bus, "DU1")
+        });
+        reopen_started.recv_timeout(deadline).unwrap();
+        let cancel_holds_admission = channels.account_counts.try_lock().is_err();
+        finish_close.send(()).unwrap();
+        cancel.join().unwrap()?;
+
+        assert!(cancel_holds_admission);
+        assert!(matches!(reopen.join().unwrap(), Err(Error::AlreadySubscribed)));
+        assert_eq!(count_frames(&stream.captured(), &account_updates_request("DU1")), 1);
+        Ok(())
+    })
+}
+
 /// TWS has one account-updates slot: a second account would switch the live
 /// subscription to its data. It is refused before anything is written, and
 /// the live subscription keeps its registration and its data.
@@ -1362,7 +1531,7 @@ fn account_updates_other_account_refused() -> Result<(), Error> {
 
     let (stream, bus) = make_bus();
     let first = account_updates_subscription(&bus, "DU1")?;
-    let subscribers = bus.shared_channels.subscribers().len();
+    let subscribers = bus.shared_channels.subscribers().live.len();
 
     let refused = account_updates_subscription(&bus, "DU2").map(|_| ());
     assert!(
@@ -1374,8 +1543,19 @@ fn account_updates_other_account_refused() -> Result<(), Error> {
         0,
         "refused request was written"
     );
-    assert_eq!(bus.shared_channels.counts.lock().unwrap().live(OutgoingMessages::RequestAccountData), 1);
-    assert_eq!(bus.shared_channels.subscribers().len(), subscribers, "refused registration left behind");
+    assert_eq!(
+        bus.shared_channels
+            .account_counts
+            .lock()
+            .unwrap()
+            .live(OutgoingMessages::RequestAccountData),
+        1
+    );
+    assert_eq!(
+        bus.shared_channels.subscribers().live.len(),
+        subscribers,
+        "refused registration left behind"
+    );
 
     stream.push_inbound(binary_proto(
         crate::messages::IncomingMessages::AccountDownloadEnd as i32,
@@ -1395,6 +1575,9 @@ fn account_updates_other_account_after_cancel() -> Result<(), Error> {
     let (stream, bus) = make_bus();
 
     let first = account_updates_subscription(&bus, "DU1")?;
+    let [_, end] = crate::transport::tests::account_update_dump("100000");
+    stream.push_inbound(end);
+    bus.dispatch()?;
     drop(first);
     assert_eq!(count_frames(&stream.captured(), &account_updates_cancel()), 1);
 
@@ -1746,36 +1929,39 @@ fn concurrent_one_shot_shared_requests_each_receive_reply() -> Result<(), Error>
     Ok(())
 }
 
-/// Every live subscription of a shared streaming type receives every frame,
-/// as with the async broadcast: two `RequestPositions` subscriptions both see
-/// each `Position` and `PositionEnd`.
+/// Every live subscription of a shared streaming type receives every frame
+/// from its own reply on, as with the async broadcast. TWS answers each
+/// `RequestPositions` with a full list and a `PositionEnd`: the first
+/// subscription, a live stream, reads both replies; the second passes over
+/// the first reply and reads its own.
 #[test]
 fn live_shared_subscriptions_each_receive_every_frame() -> Result<(), Error> {
+    use crate::messages::IncomingMessages as M;
     let (stream, bus) = make_bus();
 
     let first = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
     let second = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
 
-    stream.push_inbound(binary_proto(
-        crate::messages::IncomingMessages::Position as i32,
-        &crate::proto::Position {
-            account: Some("DU123".to_string()),
-            ..Default::default()
-        },
-    ));
-    stream.push_inbound(binary_proto(
-        crate::messages::IncomingMessages::PositionEnd as i32,
-        &crate::proto::PositionEnd {},
-    ));
-    bus.dispatch()?;
-    bus.dispatch()?;
+    for _ in 0..2 {
+        stream.push_inbound(binary_proto(
+            M::Position as i32,
+            &crate::proto::Position {
+                account: Some("DU123".to_string()),
+                ..Default::default()
+            },
+        ));
+        stream.push_inbound(binary_proto(M::PositionEnd as i32, &crate::proto::PositionEnd {}));
+        bus.dispatch()?;
+        bus.dispatch()?;
+    }
 
-    for (name, sub) in [("first", &first), ("second", &second)] {
-        let position = sub.next_timeout(TICK).unwrap_or_else(|| panic!("{name} got no Position"))?;
-        assert_eq!(position.message_type(), crate::messages::IncomingMessages::Position, "{name}");
-        let end = sub.next_timeout(TICK).unwrap_or_else(|| panic!("{name} got no PositionEnd"))?;
-        assert_eq!(end.message_type(), crate::messages::IncomingMessages::PositionEnd, "{name}");
-        assert!(sub.try_next_routed().is_none(), "{name} received a frame twice");
+    let both_replies = [M::Position, M::PositionEnd, M::Position, M::PositionEnd];
+    for (name, sub, expected) in [("first", &first, &both_replies[..]), ("second", &second, &both_replies[2..])] {
+        for message_type in expected {
+            let message = sub.next_timeout(TICK).unwrap_or_else(|| panic!("{name} got no {message_type:?}"))?;
+            assert_eq!(message.message_type(), *message_type, "{name}");
+        }
+        assert!(sub.try_next_routed().is_none(), "{name} received an extra frame");
     }
     Ok(())
 }
@@ -1825,9 +2011,319 @@ fn later_shared_subscription_does_not_see_earlier_reset() -> Result<(), Error> {
     Ok(())
 }
 
+/// A data frame and the end frame of a reply to each shared request TWS
+/// answers one request at a time (`ChannelMapping::reply_end`).
+struct ReplyFrames {
+    request: OutgoingMessages,
+    data: (IncomingMessages, Vec<u8>),
+    end: (IncomingMessages, Vec<u8>),
+}
+
+fn reply_frames() -> Vec<ReplyFrames> {
+    use crate::messages::IncomingMessages as M;
+    let frame = |message_type: M, body: &dyn Fn(M) -> Vec<u8>| (message_type, body(message_type));
+    let open_order = || {
+        frame(M::OpenOrder, &|m| {
+            binary_proto(
+                m as i32,
+                &crate::proto::OpenOrder {
+                    order_id: Some(7),
+                    ..Default::default()
+                },
+            )
+        })
+    };
+    let open_orders_end = || frame(M::OpenOrderEnd, &|m| binary_proto(m as i32, &crate::proto::OpenOrdersEnd {}));
+    vec![
+        ReplyFrames {
+            request: OutgoingMessages::RequestOpenOrders,
+            data: open_order(),
+            end: open_orders_end(),
+        },
+        ReplyFrames {
+            request: OutgoingMessages::RequestAllOpenOrders,
+            data: open_order(),
+            end: open_orders_end(),
+        },
+        ReplyFrames {
+            request: OutgoingMessages::RequestCompletedOrders,
+            data: frame(M::CompletedOrder, &|m| binary_proto(m as i32, &crate::proto::CompletedOrder::default())),
+            end: frame(M::CompletedOrdersEnd, &|m| binary_proto(m as i32, &crate::proto::CompletedOrdersEnd {})),
+        },
+        ReplyFrames {
+            request: OutgoingMessages::RequestPositions,
+            data: frame(M::Position, &|m| binary_proto(m as i32, &crate::proto::Position::default())),
+            end: frame(M::PositionEnd, &|m| binary_proto(m as i32, &crate::proto::PositionEnd {})),
+        },
+    ]
+}
+
+/// A second request made while the first one's reply is arriving reads its
+/// own full reply, not the tail of the first: TWS answers each request with
+/// a full reply and its own end marker, in the order sent.
+#[test]
+fn overlapping_shared_request_reads_its_own_reply() -> Result<(), Error> {
+    for ReplyFrames {
+        request,
+        data: (data_type, data),
+        end: (end_type, end),
+    } in reply_frames()
+    {
+        let (stream, bus) = make_bus();
+        let first = bus.send_shared_request(request, &[])?;
+        stream.push_inbound(data.clone());
+        bus.dispatch()?;
+
+        let second = bus.send_shared_request(request, &[])?;
+        for frame in [end.clone(), data.clone(), end.clone()] {
+            stream.push_inbound(frame);
+            bus.dispatch()?;
+        }
+
+        let read = |sub: &InternalSubscription, count| -> Vec<IncomingMessages> {
+            (0..count)
+                .map(|_| sub.next_timeout(TICK).expect("reply cut short").unwrap().message_type())
+                .collect()
+        };
+        assert_eq!(read(&second, 2), [data_type, end_type], "{request:?}: second request read another reply");
+        assert!(second.try_next_routed().is_none(), "{request:?}: second request read past its reply");
+        assert_eq!(read(&first, 3), [data_type, end_type, data_type], "{request:?}");
+    }
+    Ok(())
+}
+
+/// `all_open_orders` overlapping `open_orders` reads its own result set:
+/// both replies carry `OpenOrder` frames and `OpenOrderEnd`, and TWS sends
+/// the own-orders reply first.
+#[test]
+fn overlapping_open_orders_and_all_open_orders_read_own_result_sets() -> Result<(), Error> {
+    use crate::messages::IncomingMessages as M;
+    let (stream, bus) = make_bus();
+    let open_order = |order_id| {
+        binary_proto(
+            M::OpenOrder as i32,
+            &crate::proto::OpenOrder {
+                order_id: Some(order_id),
+                ..Default::default()
+            },
+        )
+    };
+    let end = || binary_proto(M::OpenOrderEnd as i32, &crate::proto::OpenOrdersEnd {});
+
+    let own = bus.send_shared_request(OutgoingMessages::RequestOpenOrders, &[])?;
+    let all = bus.send_shared_request(OutgoingMessages::RequestAllOpenOrders, &[])?;
+    for frame in [open_order(1), end(), open_order(1), open_order(2), end()] {
+        stream.push_inbound(frame);
+        bus.dispatch()?;
+    }
+
+    let read = |sub: &InternalSubscription, count| -> Vec<(M, Option<i32>)> {
+        (0..count)
+            .map(|_| {
+                let message = sub.next_timeout(TICK).expect("reply cut short").unwrap();
+                (message.message_type(), message.order_id())
+            })
+            .collect()
+    };
+    assert_eq!(read(&own, 2), [(M::OpenOrder, Some(1)), (M::OpenOrderEnd, None)]);
+    assert_eq!(read(&all, 3), [(M::OpenOrder, Some(1)), (M::OpenOrder, Some(2)), (M::OpenOrderEnd, None)]);
+    assert!(all.try_next_routed().is_none(), "all_open_orders read past its reply");
+    Ok(())
+}
+
+/// TWS draws no reply to `reqAutoOpenOrders` and its stream has no end
+/// marker: an `open_orders` reply on the same client ends only that request,
+/// and the auto stream reads on.
+#[test]
+fn auto_open_orders_survives_open_orders_reply() -> Result<(), Error> {
+    use crate::messages::IncomingMessages as M;
+    let (stream, bus) = make_bus();
+    let open_order = |order_id| {
+        binary_proto(
+            M::OpenOrder as i32,
+            &crate::proto::OpenOrder {
+                order_id: Some(order_id),
+                ..Default::default()
+            },
+        )
+    };
+    let end = || binary_proto(M::OpenOrderEnd as i32, &crate::proto::OpenOrdersEnd {});
+
+    let auto = bus.send_shared_request(OutgoingMessages::RequestAutoOpenOrders, &[])?;
+    let own = bus.send_shared_request(OutgoingMessages::RequestOpenOrders, &[])?;
+    for frame in [open_order(1), end(), open_order(2)] {
+        stream.push_inbound(frame);
+        bus.dispatch()?;
+    }
+
+    let read = |sub: &InternalSubscription, count| -> Vec<(M, Option<i32>)> {
+        (0..count)
+            .map(|_| {
+                let message = sub.next_timeout(TICK).expect("stream cut short").unwrap();
+                (message.message_type(), message.order_id())
+            })
+            .collect()
+    };
+    assert_eq!(read(&own, 2), [(M::OpenOrder, Some(1)), (M::OpenOrderEnd, None)]);
+    assert_eq!(read(&auto, 2), [(M::OpenOrder, Some(1)), (M::OpenOrder, Some(2))]);
+    assert!(auto.try_next_routed().is_none(), "auto_open_orders read an end marker");
+    Ok(())
+}
+
+/// A reset ends every unanswered request with its session: a request made
+/// after it reads the first reply that arrives.
+#[test]
+fn reset_forgets_unanswered_replies() -> Result<(), Error> {
+    use crate::messages::IncomingMessages as M;
+    let (stream, bus) = make_bus();
+
+    let _unanswered = bus.send_shared_request(OutgoingMessages::RequestOpenOrders, &[])?;
+    bus.reset();
+    let after = bus.send_shared_request(OutgoingMessages::RequestOpenOrders, &[])?;
+    stream.push_inbound(binary_proto(M::OpenOrderEnd as i32, &crate::proto::OpenOrdersEnd {}));
+    bus.dispatch()?;
+
+    let message = after.next_timeout(TICK).expect("request after the reset passed over its reply")?;
+    assert_eq!(message.message_type(), M::OpenOrderEnd);
+    Ok(())
+}
+
+/// A `cancelPositions` written right after `reqPositions` does not stop the reply: live, all
+/// four positions and the `PositionEnd` arrived after it. The cancelled request stays counted,
+/// so a request written next passes over that reply and reads its own.
+#[test]
+fn cancelled_positions_request_stays_counted() -> Result<(), Error> {
+    use crate::messages::IncomingMessages as M;
+    let ReplyFrames { data, end, .. } = reply_frames()
+        .into_iter()
+        .find(|frames| frames.request == OutgoingMessages::RequestPositions)
+        .expect("positions frames");
+    let (stream, bus) = make_bus();
+    let mb: &dyn MessageBus = bus.as_ref();
+
+    let cancelled = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
+    let ticket = cancelled.shared.expect("a shared subscription carries its ticket");
+    mb.cancel_shared_subscription(ticket, Some(&positions_cancel()))?;
+    drop(cancelled);
+    let after = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
+    for frame in [&data.1, &end.1] {
+        stream.push_inbound(frame.clone());
+        bus.dispatch()?;
+    }
+    assert!(after.try_next_routed().is_none(), "read the cancelled request's reply");
+    for frame in [&data.1, &end.1] {
+        stream.push_inbound(frame.clone());
+        bus.dispatch()?;
+    }
+
+    let first = after.next_timeout(TICK).expect("own position missing")?;
+    let second = after.next_timeout(TICK).expect("own end missing")?;
+    assert_eq!(first.message_type(), M::Position);
+    assert_eq!(second.message_type(), M::PositionEnd);
+    assert_eq!(unanswered(&bus, M::PositionEnd), 0, "both replies answered");
+    Ok(())
+}
+
+/// A request-less 2151 retires one outstanding positions reply even when no subscription still
+/// waits for it: the first request here was cancelled, so the first 2151 ends only the second
+/// and retires one reply, and the second 2151 retires the other. A request made after them
+/// reads the first `PositionEnd` that arrives instead of waiting for a reply that never comes.
+#[test]
+fn positions_unavailable_retires_one_outstanding_reply() -> Result<(), Error> {
+    use crate::messages::{IncomingMessages as M, POSITIONS_UNAVAILABLE_CODE};
+    let (stream, bus) = make_bus();
+    let mb: &dyn MessageBus = bus.as_ref();
+
+    let cancelled = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
+    mb.cancel_shared_subscription(cancelled.shared.expect("a shared subscription carries its ticket"), None)?;
+    drop(cancelled);
+    let _second = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
+    let mut counts = Vec::new();
+    for _ in 0..2 {
+        stream.push_inbound(error_frame(-1, POSITIONS_UNAVAILABLE_CODE, POSITIONS_UNAVAILABLE_MSG));
+        bus.dispatch()?;
+        counts.push(unanswered(&bus, M::PositionEnd));
+    }
+    let after = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
+    stream.push_inbound(position_end_frame());
+    bus.dispatch()?;
+
+    assert_eq!(counts, [1, 0]);
+    let message = after.next_timeout(TICK).expect("request after the 2151 passed over its reply")?;
+    assert_eq!(message.message_type(), M::PositionEnd);
+    Ok(())
+}
+
+/// One request-less 2151 ends every positions request still waiting for its `PositionEnd`
+/// (#1359), so it retires one outstanding reply for each request it ends. A request made after
+/// it reads the next `PositionEnd` even when TWS sends a single 2151 for several requests.
+#[test]
+fn one_positions_unavailable_retires_every_waiting_request() -> Result<(), Error> {
+    use crate::messages::{IncomingMessages as M, POSITIONS_UNAVAILABLE_CODE};
+    let (stream, bus) = make_bus();
+
+    let first = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
+    let second = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
+    stream.push_inbound(error_frame(-1, POSITIONS_UNAVAILABLE_CODE, POSITIONS_UNAVAILABLE_MSG));
+    bus.dispatch()?;
+    let count = unanswered(&bus, M::PositionEnd);
+    let after = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
+    stream.push_inbound(position_end_frame());
+    bus.dispatch()?;
+
+    assert_eq!(count, 0, "a reply of an ended request still counted");
+    for waiting in [&first, &second] {
+        assert!(
+            matches!(waiting.try_next_routed(), Some(RoutedItem::Notice(notice)) if notice.code == POSITIONS_UNAVAILABLE_CODE),
+            "a waiting request missed the 2151"
+        );
+    }
+    let message = after.next_timeout(TICK).expect("request after the 2151 passed over its reply")?;
+    assert_eq!(message.message_type(), M::PositionEnd);
+    Ok(())
+}
+
+/// A shared request without a cancel stays counted when its subscription
+/// ends without a cancel: TWS still sends its reply, and a later request
+/// passes over it.
+#[test]
+fn ending_without_a_cancel_keeps_the_request_counted() -> Result<(), Error> {
+    use crate::messages::IncomingMessages as M;
+    let (stream, bus) = make_bus();
+    let mb: &dyn MessageBus = bus.as_ref();
+
+    let dropped = bus.send_shared_request(OutgoingMessages::RequestOpenOrders, &[])?;
+    let ticket = dropped.shared.expect("a shared subscription carries its ticket");
+    mb.cancel_shared_subscription(ticket, None)?;
+    drop(dropped);
+    let after = bus.send_shared_request(OutgoingMessages::RequestOpenOrders, &[])?;
+    let end = || binary_proto(M::OpenOrderEnd as i32, &crate::proto::OpenOrdersEnd {});
+    stream.push_inbound(end());
+    bus.dispatch()?;
+    assert!(after.try_next_routed().is_none(), "read the dropped request's reply");
+    stream.push_inbound(end());
+    bus.dispatch()?;
+
+    let message = after.next_timeout(TICK).expect("own reply missing")?;
+    assert_eq!(message.message_type(), M::OpenOrderEnd);
+    Ok(())
+}
+
+/// Replies of `end` still counted as outstanding.
+fn unanswered<S: Stream>(bus: &TcpMessageBus<S>, end: IncomingMessages) -> usize {
+    bus.shared_channels.subscribers.lock().unwrap().unanswered.pending(end)
+}
+
 /// The registered shared subscriptions matching `predicate`.
 fn shared_subscriber_count<S: Stream>(bus: &TcpMessageBus<S>, predicate: impl Fn(&SharedSubscriber) -> bool) -> usize {
-    bus.shared_channels.subscribers.lock().unwrap().iter().filter(|s| predicate(s)).count()
+    bus.shared_channels
+        .subscribers
+        .lock()
+        .unwrap()
+        .live
+        .iter()
+        .filter(|s| predicate(s))
+        .count()
 }
 
 /// Dropping a shared subscription removes its registration, so no response
@@ -1846,6 +2342,15 @@ fn dropped_shared_subscription_is_unregistered() -> Result<(), Error> {
     drop(sub);
     drain_cleanup_signals(&bus);
     assert_eq!(registered(&bus), 1, "dropped subscription still registered");
+
+    // TWS answers the dropped request first; the survivor passes over that
+    // reply.
+    stream.push_inbound(binary_proto(
+        crate::messages::IncomingMessages::OpenOrderEnd as i32,
+        &crate::proto::OpenOrdersEnd {},
+    ));
+    bus.dispatch()?;
+    assert!(survivor.try_next_routed().is_none(), "survivor read the dropped request's reply");
 
     // The survivor is the one still registered: every response type of the
     // mapping still delivers to it, once.
@@ -1921,11 +2426,14 @@ fn shared_subscription_cancel_notifies_and_unregisters() -> Result<(), Error> {
     assert_eq!(shared_subscriber_count(&bus, |_| true), 0, "cancelled subscription still registered");
 
     let later = bus.send_shared_request(OutgoingMessages::RequestPositions, &[])?;
-    stream.push_inbound(binary_proto(
-        crate::messages::IncomingMessages::PositionEnd as i32,
-        &crate::proto::PositionEnd {},
-    ));
-    bus.dispatch()?;
+    // TWS answers the cancelled request too; `later` passes over that reply.
+    for _ in 0..2 {
+        stream.push_inbound(binary_proto(
+            crate::messages::IncomingMessages::PositionEnd as i32,
+            &crate::proto::PositionEnd {},
+        ));
+        bus.dispatch()?;
+    }
 
     let resp = sub.next_timeout(TICK).expect("cancelled shared subscription got no notification");
     assert!(matches!(resp, Err(Error::Cancelled)), "{resp:?}");
@@ -4156,6 +4664,11 @@ fn failed_write_leaves_no_registration() {
         0,
         "a failed write must leave no shared subscription registered"
     );
+    assert_eq!(
+        bus.shared_channels.subscribers().unanswered.pending(IncomingMessages::PositionEnd),
+        0,
+        "a failed write must leave no request awaiting a reply"
+    );
 }
 
 #[test]
@@ -4773,6 +5286,60 @@ fn rate_limited_bus(limiter: &crate::RateLimiter) -> (MemoryStream, Arc<TcpMessa
     let (stream, bus) = make_bus();
     bus.set_rate_limiter(limiter.clone());
     (stream, bus)
+}
+
+#[test]
+fn account_updates_rate_limiter_sends_one_initial_frame_then_the_replay_pair() -> Result<(), Error> {
+    let limiter = crate::RateLimiter::per_second(1);
+    let (stream, bus) = rate_limited_bus(&limiter);
+    let on = account_updates_request("DU1");
+    let off = account_updates_unsubscribe("DU1");
+    let first = account_updates_subscription(&bus, "DU1")?;
+    assert_eq!(frame_payloads(&stream.captured()), [&on[..]]);
+
+    let second = account_updates_subscription(&bus, "DU1")?;
+    assert_eq!(frame_payloads(&stream.captured()), [&on[..], &off[..], &on[..]]);
+
+    // Keep fixture teardown from waiting for the ordinary unsubscribe slot.
+    bus.connection_state.set_disconnected();
+    drop((first, second));
+    Ok(())
+}
+
+#[test]
+fn positions_cancel_during_account_pacing_does_not_wait_for_the_account_slot() -> Result<(), Error> {
+    let (stream, bus) = make_bus();
+    let positions = positions_subscription(&bus)?;
+    let limiter = crate::RateLimiter::per_second(1);
+    let barrier = Instant::now() + Duration::from_secs(60);
+    limiter.reserve(barrier, false);
+    let occupied = limiter.reserved_until();
+    bus.set_rate_limiter(limiter.clone());
+
+    thread::scope(|scope| -> Result<(), Error> {
+        let opening = scope.spawn(|| account_updates_subscription(&bus, "DU1"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while limiter.reserved_until() == occupied && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let account_was_pacing = limiter.reserved_until() != occupied;
+        let (finished, cancellation) = std::sync::mpsc::channel();
+        let cancelling = scope.spawn(move || {
+            drop(positions);
+            finished.send(()).unwrap();
+        });
+        let cancelled = cancellation.recv_timeout(Duration::from_secs(5));
+        // Release the deliberately unavailable permit even when cancel is
+        // incorrectly blocked behind it.
+        bus.connection_state.set_disconnected();
+        cancelling.join().unwrap();
+        assert!(account_was_pacing);
+        assert!(matches!(opening.join().unwrap(), Err(Error::Reconnecting)));
+        assert!(cancelled.is_ok());
+        assert_eq!(count_frames(&stream.captured(), &positions_cancel()), 1);
+        assert_eq!(count_frames(&stream.captured(), &account_updates_request("DU1")), 0);
+        Ok(())
+    })
 }
 
 #[test]
@@ -5601,4 +6168,20 @@ fn positions_unavailable_ends_only_pending_positions() -> Result<(), Error> {
     let notice = notice_stream.next_timeout(TICK).expect("notice stream missed the 2151").expect_notice();
     assert_eq!(notice.code, POSITIONS_UNAVAILABLE_CODE);
     Ok(())
+}
+
+/// An account-updates write whose session ended after its subscription was registered is
+/// refused with `Error::Reconnecting`, as a write tried during the reset is: nothing is written.
+#[test]
+fn account_request_from_an_ended_session_is_refused_unsent() {
+    const MARKER: &[u8] = b"account-request-across-reset";
+    let (stream, bus) = make_bus();
+    let session = bus.session_generation();
+    bus.reset();
+
+    let refused = bus.write_account_request(session, MARKER, None);
+
+    assert!(matches!(refused, Err(Error::Reconnecting)), "got {refused:?}");
+    assert!(refused.is_err_and(|e| e.is_unsent()), "a refusal before the write must read as unsent");
+    assert_eq!(count_frames(&stream.captured(), MARKER), 0);
 }

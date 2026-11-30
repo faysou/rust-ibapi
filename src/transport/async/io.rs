@@ -5,7 +5,7 @@
 //! already-unframed body so callers don't repeat the length-prefix dance.
 
 use std::fmt;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,41 @@ use crate::transport::common::validate_frame_length;
 use crate::transport::r#async::ShutdownSignal;
 use crate::transport::raw_capture::RawFrameTap;
 
+/// The caller can abandon the account operation until its first byte.
+pub(crate) struct AccountAdmission(watch::Receiver<bool>);
+
+pub(crate) struct AbandonAccountWrite(watch::Sender<bool>);
+
+impl Drop for AbandonAccountWrite {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
+impl AccountAdmission {
+    pub(crate) fn new() -> (Self, AbandonAccountWrite) {
+        let (caller, receiver) = watch::channel(false);
+        (Self(receiver), AbandonAccountWrite(caller))
+    }
+
+    pub(super) async fn cancelled(&self) {
+        let mut receiver = self.0.clone();
+        let _ = receiver.wait_for(|abandoned| *abandoned).await;
+    }
+
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.open().map(drop)
+    }
+
+    fn open(&self) -> Result<watch::Ref<'_, bool>, Error> {
+        let guard = self.0.borrow();
+        if *guard {
+            return Err(Error::Cancelled);
+        }
+        Ok(guard)
+    }
+}
+
 #[async_trait]
 pub(crate) trait AsyncIo {
     async fn read_message(&self) -> Result<Vec<u8>, Error>;
@@ -31,7 +66,10 @@ pub(crate) trait AsyncIo {
     /// breaks the connection, including an unfinished flush. A buffered
     /// writer may have sent only part of the frame to its peer.
     async fn write_all(&self, buf: &[u8]) -> Result<(), Error>;
-    async fn write_all_tracked(&self, buf: &[u8], started: &AtomicBool) -> Result<(), Error> {
+    async fn write_all_tracked(&self, buf: &[u8], started: &AtomicBool, admission: Option<&AccountAdmission>) -> Result<(), Error> {
+        if let Some(admission) = admission {
+            admission.check()?;
+        }
         self.write_all(buf).await?;
         started.store(true, Ordering::Relaxed);
         Ok(())
@@ -298,11 +336,19 @@ impl AsyncIo for AsyncSocket {
     }
 
     async fn write_all(&self, buf: &[u8]) -> Result<(), Error> {
-        self.write_all_tracked(buf, &AtomicBool::new(false)).await
+        self.write_all_tracked(buf, &AtomicBool::new(false), None).await
     }
 
-    async fn write_all_tracked(&self, buf: &[u8], started: &AtomicBool) -> Result<(), Error> {
-        let mut writer = self.writer.lock().await;
+    async fn write_all_tracked(&self, buf: &[u8], started: &AtomicBool, admission: Option<&AccountAdmission>) -> Result<(), Error> {
+        let mut writer = if let Some(admission) = admission {
+            tokio::select! {
+                biased;
+                () = admission.cancelled() => return Err(Error::Cancelled),
+                writer = self.writer.lock() => writer,
+            }
+        } else {
+            self.writer.lock().await
+        };
         let writer = self.open_half(&mut writer)?;
         // Declared after `writer`, so it drops first: a break lands while the
         // writer is still held, and cannot interleave with `reconnect`.
@@ -320,6 +366,21 @@ impl AsyncIo for AsyncSocket {
             biased;
             err = self.interrupted() => Err(err),
             result = async {
+                if let Some(admission) = admission {
+                    let first_write = writer.write_buf(&mut progress.remaining);
+                    tokio::pin!(first_write);
+                    let written = tokio::select! {
+                        biased;
+                        () = admission.cancelled() => return Err(Error::Cancelled),
+                        result = poll_fn(|cx| {
+                            let _caller = admission.open()?;
+                            first_write.as_mut().poll(cx).map_err(Error::from)
+                        }) => result?,
+                    };
+                    if written == 0 {
+                        return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                    }
+                }
                 writer.write_all_buf(&mut progress.remaining).await?;
                 writer.flush().await?;
                 progress.flushed = true;
