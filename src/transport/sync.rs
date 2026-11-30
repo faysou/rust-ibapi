@@ -595,6 +595,14 @@ impl<S: Stream> TcpMessageBus<S> {
         Ok(session)
     }
 
+    fn ensure_write_generation(&self, generation: u64) -> Result<(), Error> {
+        self.ensure_connected()?;
+        if generation != self.session_generation() {
+            return Err(Error::Reconnecting);
+        }
+        Ok(())
+    }
+
     fn reset(&self) {
         debug!("reset message bus");
         // Before failing the routes, so a subscription that reads the reset

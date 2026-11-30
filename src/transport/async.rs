@@ -962,6 +962,14 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
         Ok(session)
     }
 
+    fn ensure_write_generation(&self, generation: u64) -> Result<(), Error> {
+        self.ensure_connected()?;
+        if generation != self.session_generation() {
+            return Err(Error::Reconnecting);
+        }
+        Ok(())
+    }
+
     /// Fail all registered channels with `Error::ConnectionReset`, before a
     /// reconnect is attempted.
     async fn reset_channels(&self) {
