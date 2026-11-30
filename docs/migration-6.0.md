@@ -2197,7 +2197,7 @@ record on `order.perm_id`.
 
 To read a completed record's status and quantities, use `CompletedOrder::status()`.
 A completed order's `order.total_quantity` is the quantity left unfilled, not the size ordered.
-### 70. A cancel or modify no longer ends the order's earlier subscription
+### 67. A cancel or modify no longer ends the order's earlier subscription
 
 5.x kept one subscription per order ID: `cancel_order`, or a modify through another
 `place_order` with the same ID, replaced the earlier subscription's route: on the async client
@@ -2225,7 +2225,7 @@ subscription on the ID now stays live and receives each of the order's frames on
   is the order's only one, it is the newest, and a refusal of that modify ends it with the error
   although the order is still working, as in 5.x. Send modifies with `place_order` to keep it.
 
-### 71. `executions()` replies no longer reach order subscriptions or `order_update_stream`
+### 68. `executions()` replies no longer reach order subscriptions or `order_update_stream`
 
 An `ExecutionData` frame that answers `executions()` carries that request's id; a live fill
 carries -1. 5.x delivered a reply for an order with an open `place_order` subscription to that
@@ -2240,7 +2240,7 @@ subscription instead of the request, and copied every reply, with its commission
 - **`executions()`**: a reply receives commission reports for the executions it lists until its
   end marker. Overlapping replies for the same execution each receive the report, while each
   reply suppresses repeated copies of its current report. Use `execution_id` to apply changes.
-### 72. `Quote` reads `None` for a side with no quote
+### 69. `Quote` reads `None` for a side with no quote
 
 TWS reports a side with no quote as a price tick with size `0` and a placeholder price: `-1` for
 options and indices, `-1` times the price magnifier (`-100`) for a magnified contract, and `0`
@@ -2265,7 +2265,7 @@ side sees `None` instead. The `TickPrice` and `TickPriceSize` ticks still carry 
 `last` and `last_size` keep the values TWS sends. A last-price placeholder can appear as
 `Some(-1.0)` or `Some(-100.0)` with `last_size` set to `Some(0.0)`. EUR.USD can also report
 a real positive last price with the same size, so size alone cannot identify a placeholder.
-### 63. `Currency::default()` is empty
+### 70. `Currency::default()` is empty
 
 5.x defaulted `Currency` to `"USD"`, so a `Contract` struct literal ending in
 `..Default::default()` that never set `currency`, and `Contract::default()` itself, asked TWS
@@ -2305,7 +2305,7 @@ let contract = Contract::stock("AAPL").build();
 
 Code that compares a contract's currency with `Currency::default()` to mean USD now compares
 with the empty currency.
-### 64. Error 10089 ends the subscription
+### 71. Error 10089 ends the subscription
 
 5.x treated 10089 ("Requested market data requires additional subscription for API ... Delayed
 market data is available") as a data advisory (#677): a `market_data`, `realtime_bars` or
@@ -2324,7 +2324,7 @@ still sends 10089 and the stream ends.
 `market_depth` also ends on 10089 now, with the same `Err(Error::Notice)`; it used to stay open
 after the notice with no rows. Its drop still writes the cancel, which TWS answers with 310: one
 AAPL `ISLAND` request was probed for depth, against 36 for the other request kinds.
-### 65. `TimeInForce` gains `Minutes`
+### 72. `TimeInForce` gains `Minutes`
 
 IB uses the time in force `Minutes` for cryptocurrency limit orders on PAXOS: an unfilled order
 is cancelled after 5 minutes. 5.x decoded it as `TimeInForce::Unknown("Minutes")`. It is now
@@ -2334,7 +2334,7 @@ The compiler finds an exhaustive `match` on `TimeInForce` that lacks the new arm
 a comparison or match against `Unknown("Minutes")`: that code still compiles and no longer
 matches. Serialized, `TimeInForce` is the wire string, so an `Order` with it writes `"Minutes"`
 and reads back as the new variant.
-### 67. 10197 continues a `market_data` subscription
+### 73. 10197 continues a `market_data` subscription
 
 During an internet outage TWS sends error 10197 ("No market data during competing live session")
 on a `reqMktData` request and keeps the request: its ticks resume on the same request id once the
