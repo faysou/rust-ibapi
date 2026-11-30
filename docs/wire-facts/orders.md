@@ -40,8 +40,6 @@ Placement, echoes, status, executions and completed orders. Format: [README](REA
 - **Not probed:** a longer gap and a gateway restart. A different client id, TWS, and release by
   re-sending with `transmit=true` were probed later on TWS; see
   [Held orders: listings, cancel sequence, other clients, release](#held-orders-listings-cancel-sequence-other-clients-release).
-- **Not probed in this Gateway session:** a longer gap, a different client id, a restart, and
-  whether re-sending with `transmit=true` releases a held order.
 
 ### Held parent and children
 
@@ -556,11 +554,16 @@ with `IBAPI_RECORDING_DIR`.*
 
 *Live 2026-11-25 19:15 UTC, paper TWS, server 223; `time` with `last_n_days = 7`.*
 
-- `time` from 1978-01-01 00:00 UTC to the present was accepted: each date from one day to
-  48 years back (1978-01-01, 1980, 2002, 30, 60, 365 and 3,650 days back) returned the same 317
-  executions as the 7-day window. 1977-12-31 and earlier (1977-08-14, 1975, 1970-01-02,
-  1970-01-01) drew 10314 "The date, time, or time-zone entered is invalid." A `time` one day
-  ahead returned no executions and no error.
+- `time` from 1978-01-01 00:00 UTC to the present was accepted: the dates 1978-01-01, 1980, 2002,
+  and 30, 60, 365 and 3,650 days back returned the same 317 executions as the 7-day window,
+  which reaches back no further than 7 days. 1977-12-31 and earlier (1977-08-14, 1975,
+  1970-01-02, 1970-01-01) drew 10314 "The date, time, or time-zone entered is invalid." A `time`
+  one day ahead returned no executions and no error.
+- A `time` one day back also returned the 317, although fills of 2026-11-24 around 16:30 UTC (the
+  option exercises recorded in the exercise entries below) lay before that cutoff. A run on
+  2026-11-30 cut at the second, and a cutoff one day back returned 30 of 292 rows
+  ([`Execution.time` rendering](#executiontime-rendering)). So the one-day-back result was not
+  reproduced, and its cause is not known.
 
 ### Commission report timing and values
 
@@ -1083,7 +1086,6 @@ below.
 - **Not probed:** a futures or EFP order, where `refFuturesConId` would be set; a filled or
   partially filled order.
 
-
 ### Order rejections outside the 200-399 band
 
 *Live 2026-11-23 23:12-23:23Z (Monday evening ET; US stocks closed, EUR.USD trading), paper TWS,
@@ -1288,6 +1290,7 @@ client id.*
 - **Not probed:** a filled order's cancel (needs a trading day); a global cancel of a
   PendingCancel order (the earlier 161 there left the order unchanged); a partly filled order;
   IB Gateway.
+
 ### `Minutes` time in force on a crypto order
 
 *Live 2026-11-25 11:01 UTC, paper TWS, server 223; the account has no crypto trading permission.*
@@ -1297,6 +1300,7 @@ client id.*
   same order with `tif` DAY drew 201 "The crypto buy order must be Minutes or IOC." instead.
 - `completed_orders` lists the rejected order with `tif` `Minutes`.
 - **Not probed:** the 5-minute cancel of an unfilled `Minutes` order (needs crypto permission).
+
 ### Non-US orders outside and during the trading session
 
 *Live 2026-11-24 22:03-22:17 UTC (SEHK, HKFE, TSE, OSE and KSE closed) and 2026-11-24
@@ -1381,16 +1385,12 @@ permission, so an order that passes every other check is rejected for that.*
   cancels an unfilled `Minutes` order after 5 minutes; this run could not observe that, as every
   order was rejected.
 - The open order and the Inactive status came before the 201 in all 21 orders that drew both,
-  0.1 to 33 ms apart; the open order and status were then sent again. A downstream run reported
-  the 201 first in some orders, 0.1 to 0.7 s apart; this run did not reproduce it.
+  0.1 to 33 ms apart; the open order and status were then sent again.
 - The 10052, 10289 and 10244 refusals came within 4 ms, with no open order: these orders are not
   in completed orders either. Each order that drew a 201 is in `completed_orders` with its order
   id and perm id, status `Cancelled`, and `completed_status` "Rejected by System:" followed by
   the 201 text. A market order shows the price cap IB set (`lmt` 58796.25 on a SELL, 58798 on a 10 USD
   BUY, whose quantity became 0.00017006).
-- Observed once, in a downstream run on 2026-11-25: an order with a refused time in force drew no
-  frame at all for 55 minutes and then appeared in completed orders as rejected. Not reproduced
-  here.
 - **Not probed:** fills and the 5-minute cancel of a `Minutes` order (needs crypto permission);
   ZEROHASH; other crypto symbols; GTD and OPG.
 
@@ -1405,8 +1405,7 @@ market, EUR.USD market orders.*
 - A member placed after another member filled is rejected: EUR.USD BUY 20,000 MKT in a group
   filled at once; a second BUY 20,000 MKT in the same group went `Inactive`, then drew 201 "Order
   rejected - reason:OCA group is already filled".
-- **Not probed:** `ocaType` 2 (reduce with block) and 3. Reported downstream the same day: type 2
-  reduces the remaining members by the filled quantity, with block.
+- **Not probed:** `ocaType` 2 (reduce with block) and 3.
 
 ### Bracket child quantity follows the parent
 
@@ -1433,11 +1432,9 @@ market, EUR.USD market orders.*
 | Cancel of the order rejected with 200                          | 10147 "OrderId 6 that needs to be cancelled is not found."                          |
 | Second cancel of an order cancelled 3 s before                 | 10148 "OrderId 5 that needs to be cancelled cannot be cancelled, state: Cancelled." |
 
-- 10311 ("This order will be directly routed to ...") did not appear because the TWS API
-  precautionary setting allowed direct routes. With the setting off, a downstream adapter saw
-  10311 for directed orders.
-- Reported downstream the same day: 10147 for cancels of orders it had cancelled earlier. Not
-  reproduced here: a second cancel within the session drew 10148.
+- 10311 ("This order will be directly routed to ...") did not appear. Whether it fires depends on
+  the TWS API precautionary setting
+  ([Orders TWS discards](#orders-tws-discards-461-and-10311)).
 - **Not probed:** a modify that changes the exchange of a held order.
 
 ### Option orders acknowledged late
@@ -1451,8 +1448,6 @@ money) BUY 1 LMT 0.05.*
   reply also reached the order's stream as an `OpenOrder` and an `OrderStatus` `PendingSubmit`.
 - A second order cancelled 3.5 s after placing went `PendingCancel` 1.7 s after the cancel, then
   `Cancelled`.
-- A downstream adapter reported delays from 1.5 s to 60 s on the same paper TWS. Treat an option
-  order without an acknowledgement as pending, not lost.
 - **Not probed:** option orders on IB Gateway or a live account; other option roots.
 ### Cash quantity
 
