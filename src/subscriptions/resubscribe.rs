@@ -32,11 +32,11 @@ use crate::transport::farm_watch::{FarmMark, FarmRecovery};
 /// describe (the stream code table in `resubscribe_tests.rs` gives each its
 /// evidence). A routine notice ([`routine`]) is yielded without a gap too; any
 /// other is yielded, and logged as a spec gap.
-const STREAM_NOTICES: &[i32] = &[165, 2151, 10089, 10167, 10197, 10299];
+const STREAM_NOTICES: &[i32] = &[165, 2151, 10167, 10197, 10299];
 
 /// Errors from TWS that the wire facts show ending a stream's request. Any
 /// other ends the stream too, and is logged as a spec gap.
-const STREAM_ERRORS: &[i32] = &[162, 200, 321, 354, 420, 2151, 10092, 10168, 10189, 10314];
+const STREAM_ERRORS: &[i32] = &[162, 200, 321, 354, 420, 2151, 10089, 10092, 10168, 10189, 10314];
 
 /// The longest wait for the historical-data farms after a 10182 before
 /// reopening anyway, in case TWS never reports the farm back. A policy, not a

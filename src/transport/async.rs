@@ -12,7 +12,7 @@ pub(crate) use io::read_framed_message;
 /// The stream traits, for test fixtures that stand in for a socket.
 #[cfg(test)]
 pub(crate) use io::{AsyncIo, AsyncReconnect};
-pub(crate) use io::{AsyncSocket, AsyncStream, CancelWrite, Connector, WriteAdmission};
+pub(crate) use io::{AsyncSocket, AsyncStream, Connector, WriteAdmission};
 use registry::{Route, SenderHash, SharedChannels, SharedReplySkip};
 pub(crate) use shutdown::ShutdownSignal;
 
@@ -261,9 +261,6 @@ pub trait AsyncMessageBus: Send + Sync {
     /// [`Error::Shutdown`] after a shutdown, or [`Error::Timeout`] if
     /// `deadline` passes first.
     async fn wait_connected(&self, deadline: Option<tokio::time::Instant>) -> Result<(), Error>;
-
-    /// Sleep for `duration`, or until shutdown is requested: then [`Error::Shutdown`].
-    async fn sleep(&self, duration: std::time::Duration) -> Result<(), Error>;
 
     fn is_connected(&self) -> bool;
 
@@ -962,14 +959,6 @@ impl<S: AsyncStream> AsyncTcpMessageBus<S> {
         Ok(session)
     }
 
-    fn ensure_write_generation(&self, generation: u64) -> Result<(), Error> {
-        self.ensure_connected()?;
-        if generation != self.session_generation() {
-            return Err(Error::Reconnecting);
-        }
-        Ok(())
-    }
-
     /// Fail all registered channels with `Error::ConnectionReset`, before a
     /// reconnect is attempted.
     async fn reset_channels(&self) {
@@ -1634,14 +1623,6 @@ impl<S: AsyncStream> AsyncMessageBus for AsyncTcpMessageBus<S> {
 
     async fn wait_connected(&self, deadline: Option<tokio::time::Instant>) -> Result<(), Error> {
         self.connection_state.wait_connected(deadline).await
-    }
-
-    async fn sleep(&self, duration: std::time::Duration) -> Result<(), Error> {
-        self.shutdown.sleep(duration).await;
-        if self.shutdown.is_requested() {
-            return Err(Error::Shutdown);
-        }
-        Ok(())
     }
 
     fn is_connected(&self) -> bool {

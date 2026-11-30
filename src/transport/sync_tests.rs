@@ -3272,6 +3272,7 @@ fn routed_label(item: RoutedItem) -> String {
         RoutedItem::Notice(notice) => format!("notice {}", notice.code),
         RoutedItem::Gap(gap) => format!("gap {gap}"),
         RoutedItem::Error(e) => format!("error {e}"),
+        RoutedItem::FarmDisconnected(notice, _) => format!("error {notice}"),
     }
 }
 
@@ -4368,7 +4369,7 @@ impl Io for HandoffSocket {
         let is_sender = carries(buf, self.marker);
         let already_written = is_sender && self.pause_after_write;
         if already_written {
-            self.stream.write_all(buf)?;
+            self.stream.write_all(buf, deadline)?;
         }
         if is_sender {
             state.sender_queued = true;
@@ -5084,7 +5085,7 @@ fn bounded_historical_route_delivers_the_bars_after_10299() -> Result<(), Error>
     let context = DecoderContext::new(crate::server_versions::PROTOBUF_HISTORICAL_DATA);
     let (stream, bus) = make_bus();
     let bound = BufferBound::for_stream::<HistoricalDataFrame>(Some(4), &context)?;
-    let internal = bus.send_request_capped(request_id, &[], bound)?;
+    let internal = bus.send_request_capped(request_id, &[], bound, None)?;
     let subscription: Subscription<HistoricalDataFrame> = Subscription::new(bus.clone(), internal, context);
 
     for frame in substituted_bar_frames(request_id) {
@@ -6214,45 +6215,33 @@ fn account_request_from_an_ended_session_is_refused_unsent() {
     assert_eq!(count_frames(&stream.captured(), MARKER), 0);
 }
 
-/// A request-id or order route registered before a reset is refused with `Error::Reconnecting`
-/// if its write comes after it, as a write tried during the reset is: nothing was written. The
-/// reset already failed the route, so a request written into the new session would draw a
-/// reply no subscription reads, or place an order whose caller saw it fail. Here the
-/// write waits on the rate limiter (half a second) while the reset runs.
+/// A request-id route registered before a reset is refused with `Error::Reconnecting` if its
+/// write comes after it, as a write tried during the reset is: nothing was written. The reset
+/// already failed the route, so a request written into the new session would draw a reply no
+/// subscription reads. Here the write waits on the rate limiter (half a second) while the reset
+/// runs. (An order route is registered under the session gate at write time, so it has no such
+/// window.)
 #[test]
 fn route_registered_before_a_reset_is_not_written_after_it() {
     const MARKER: &[u8] = b"request-across-reset";
 
-    for order in [false, true] {
-        // Burst of 1, then one every 500 ms: the first send spends it.
-        let limiter = crate::RateLimiter::per_second(2);
-        let (stream, bus) = rate_limited_bus(&limiter);
-        bus.send_message(b"spends-the-burst").unwrap();
+    // Burst of 1, then one every 500 ms: the first send spends it.
+    let limiter = crate::RateLimiter::per_second(2);
+    let (stream, bus) = rate_limited_bus(&limiter);
+    bus.send_message(b"spends-the-burst").unwrap();
 
-        let sent = std::thread::scope(|scope| {
-            let sender = scope.spawn(|| {
-                let mb: &dyn MessageBus = bus.as_ref();
-                let sent = if order {
-                    mb.send_order_request(OrderId::from(7), MARKER)
-                } else {
-                    mb.send_request(RequestId::nth(100), MARKER)
-                };
-                sent.map(|_| ())
-            });
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while bus.requests.len() + bus.orders.len() == 0 {
-                assert!(Instant::now() < deadline, "order={order}: the route was never registered");
-                std::thread::yield_now();
-            }
-            bus.reset();
-            sender.join().unwrap()
-        });
+    let sent = std::thread::scope(|scope| {
+        let sender = scope.spawn(|| bus.send_request(RequestId::nth(100), MARKER).map(|_| ()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while bus.requests.len() == 0 {
+            assert!(Instant::now() < deadline, "the route was never registered");
+            std::thread::yield_now();
+        }
+        bus.reset();
+        sender.join().unwrap()
+    });
 
-        assert!(matches!(sent, Err(Error::Reconnecting)), "order={order}: got {sent:?}");
-        assert!(
-            sent.is_err_and(|e| e.is_unsent()),
-            "order={order}: a refusal before the write must read as unsent"
-        );
-        assert_eq!(count_frames(&stream.captured(), MARKER), 0, "order={order}");
-    }
+    assert!(matches!(sent, Err(Error::Reconnecting)), "got {sent:?}");
+    assert!(sent.is_err_and(|e| e.is_unsent()), "a refusal before the write must read as unsent");
+    assert_eq!(count_frames(&stream.captured(), MARKER), 0);
 }

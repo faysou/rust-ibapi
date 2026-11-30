@@ -1506,7 +1506,7 @@ fn account_updates_unsubscribe(name: &str) -> Vec<u8> {
 }
 
 async fn account_updates_subscription(bus: &Arc<AsyncTcpMessageBus<MemoryStream>>, name: &str) -> Result<AccountUpdatesSubscription, Error> {
-    let (admission, _caller) = AccountAdmission::new();
+    let (admission, _caller) = WriteAdmission::without_deadline();
     let internal = bus
         .send_account_updates_request(
             &account(name),
@@ -1672,7 +1672,7 @@ async fn account_updates_reopen_during_last_cancel_refuses_abandoned_reply() {
     use futures::FutureExt;
 
     let (stream, bus) = make_bus();
-    let (admission, _caller) = AccountAdmission::new();
+    let (admission, _caller) = WriteAdmission::without_deadline();
     let original = bus
         .send_account_updates_request(
             &account("DU1"),
@@ -3057,6 +3057,7 @@ fn routed_label(item: RoutedItem) -> String {
         RoutedItem::Notice(notice) => format!("notice {}", notice.code),
         RoutedItem::Gap(gap) => format!("gap {gap}"),
         RoutedItem::Error(e) => format!("error {e}"),
+        RoutedItem::FarmDisconnected(notice, _) => format!("error {notice}"),
     }
 }
 
@@ -3824,7 +3825,7 @@ impl AsyncIo for HandoffSocket {
         let is_sender = carries(buf, self.marker);
         let already_written = is_sender && self.pause_after_write;
         if already_written {
-            self.stream.write_all(buf).await?;
+            self.stream.write_all(buf, admission).await?;
         }
         if is_sender {
             self.state.send_modify(|s| s.sender_queued = true);
@@ -4648,7 +4649,7 @@ async fn bounded_historical_route_delivers_the_bars_after_10299() {
     let context = DecoderContext::new(server_versions::PROTOBUF_HISTORICAL_DATA);
     let (stream, bus) = make_bus();
     let bound = BufferBound::for_stream::<HistoricalDataFrame>(Some(4), &context).unwrap();
-    let internal = bus.send_request_capped(request_id, vec![], bound).await.unwrap();
+    let internal = bus.send_request_capped(request_id, vec![], bound, None).await.unwrap();
     let mut subscription: Subscription<HistoricalDataFrame> =
         Subscription::new_from_internal(internal, bus.clone(), Some(request_id.raw()), None, context);
 
@@ -5561,40 +5562,31 @@ async fn shared_request_from_an_ended_session_is_refused_unsent() {
     assert_eq!(bus.shared_channels.unanswered(crate::messages::IncomingMessages::PositionEnd), 0);
 }
 
-/// A request-id or order route registered before a reset is refused with `Error::Reconnecting`
-/// if its write comes after it, as a write tried during the reset is: nothing was written. The
-/// reset already failed the route, so a request written into the new session would draw a
-/// reply no subscription reads, or place an order whose caller saw it fail. Here the
-/// write waits on the rate limiter while the reset runs.
+/// A request-id route registered before a reset is refused with `Error::Reconnecting` if its
+/// write comes after it, as a write tried during the reset is: nothing was written. The reset
+/// already failed the route, so a request written into the new session would draw a reply no
+/// subscription reads. Here the write waits on the rate limiter while the reset runs. (An order
+/// route is registered under the session gate at write time, so it has no such window.)
 #[tokio::test(start_paused = true)]
 async fn route_registered_before_a_reset_is_not_written_after_it() {
     const MARKER: &[u8] = b"request-across-reset";
 
-    for order in [false, true] {
-        let (stream, bus) = make_bus();
-        // Burst of 1, then one a second: the first send spends it.
-        bus.set_rate_limiter(crate::RateLimiter::per_second(1));
-        bus.send_message(b"spends-the-burst".to_vec()).await.unwrap();
+    let (stream, bus) = make_bus();
+    // Burst of 1, then one a second: the first send spends it.
+    bus.set_rate_limiter(crate::RateLimiter::per_second(1));
+    bus.send_message(b"spends-the-burst".to_vec()).await.unwrap();
 
-        let send: std::pin::Pin<Box<dyn std::future::Future<Output = Result<AsyncInternalSubscription, Error>> + Send>> = if order {
-            Box::pin(bus.send_order_request(OrderId::from(7), MARKER.to_vec()))
-        } else {
-            Box::pin(bus.send_request(RequestId::nth(100), MARKER.to_vec()))
-        };
-        let mut send = send;
-        tokio::select! {
-            biased;
-            result = &mut send => panic!("order={order}: the send should wait on the rate limiter, got {:?}", result.map(|_| ())),
-            () = tokio::task::yield_now() => {}
-        }
-        bus.reset_channels().await;
-        let sent = send.await.map(|_| ());
-
-        assert!(matches!(sent, Err(Error::Reconnecting)), "order={order}: got {sent:?}");
-        assert!(
-            sent.is_err_and(|e| e.is_unsent()),
-            "order={order}: a refusal before the write must read as unsent"
-        );
-        assert_eq!(count_frames(&stream.captured(), MARKER), 0, "order={order}");
+    let send = bus.send_request(RequestId::nth(100), MARKER.to_vec());
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        result = &mut send => panic!("the send should wait on the rate limiter, got {:?}", result.map(|_| ())),
+        () = tokio::task::yield_now() => {}
     }
+    bus.reset_channels().await;
+    let sent = send.await.map(|_| ());
+
+    assert!(matches!(sent, Err(Error::Reconnecting)), "got {sent:?}");
+    assert!(sent.is_err_and(|e| e.is_unsent()), "a refusal before the write must read as unsent");
+    assert_eq!(count_frames(&stream.captured(), MARKER), 0);
 }

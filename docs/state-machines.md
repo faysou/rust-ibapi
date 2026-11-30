@@ -234,8 +234,7 @@ code and text.
 | --- | --- | --- |
 | 165 | notice: yielded | [Streams across an internet outage](wire-facts/market-data.md#streams-across-an-internet-outage) |
 | 2151 | notice: yielded | [A positions request during an internet outage gets 2151, then nothing](wire-facts/accounts.md#a-positions-request-during-an-internet-outage-gets-2151-then-nothing) |
-| 10089 | notice: yielded | [10089 ends the request without an end marker](wire-facts/protocol.md#10089-ends-the-request-without-an-end-marker) |
-| 10167 | notice: yielded | [10089 ends the request without an end marker](wire-facts/protocol.md#10089-ends-the-request-without-an-end-marker) |
+| 10167 | notice: yielded | [Market data type and permission notices](wire-facts/market-data.md#market-data-type-and-permission-notices) |
 | 10197 | notice: yielded | [Streams across an internet outage](wire-facts/market-data.md#streams-across-an-internet-outage) |
 | 10299 | notice: yielded | [10299 `whatToShow` substitution](wire-facts/market-data.md#10299-whattoshow-substitution) |
 | 162 | error: ends the stream | [Cancel after a request-bound terminal error](wire-facts/protocol.md#cancel-after-a-request-bound-terminal-error) |
@@ -244,6 +243,7 @@ code and text.
 | 354 | error: ends the stream | [Cancel after a request-bound terminal error](wire-facts/protocol.md#cancel-after-a-request-bound-terminal-error) |
 | 420 | error: ends the stream | [Cancel after a request-bound terminal error](wire-facts/protocol.md#cancel-after-a-request-bound-terminal-error) |
 | 2151 | error: ends the stream | [A positions request during an internet outage gets 2151, then nothing](wire-facts/accounts.md#a-positions-request-during-an-internet-outage-gets-2151-then-nothing) |
+| 10089 | error: ends the stream | [Market data type and permission notices](wire-facts/market-data.md#market-data-type-and-permission-notices) |
 | 10092 | error: ends the stream | [Cancel after a request-bound terminal error](wire-facts/protocol.md#cancel-after-a-request-bound-terminal-error) |
 | 10168 | error: ends the stream | [Cancel after a request-bound terminal error](wire-facts/protocol.md#cancel-after-a-request-bound-terminal-error) |
 | 10189 | error: ends the stream | [Cancel after a request-bound terminal error](wire-facts/protocol.md#cancel-after-a-request-bound-terminal-error) |

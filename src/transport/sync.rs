@@ -595,14 +595,6 @@ impl<S: Stream> TcpMessageBus<S> {
         Ok(session)
     }
 
-    fn ensure_write_generation(&self, generation: u64) -> Result<(), Error> {
-        self.ensure_connected()?;
-        if generation != self.session_generation() {
-            return Err(Error::Reconnecting);
-        }
-        Ok(())
-    }
-
     fn reset(&self) {
         debug!("reset message bus");
         // Before failing the routes, so a subscription that reads the reset
@@ -1368,14 +1360,6 @@ impl<S: Stream> MessageBus for TcpMessageBus<S> {
 
     fn wait_connected(&self, deadline: Option<Instant>) -> Result<(), Error> {
         self.connection_state.wait_connected(deadline)
-    }
-
-    fn sleep(&self, duration: std::time::Duration) -> Result<(), Error> {
-        self.shutdown.wait_timeout(duration);
-        if self.is_shutting_down() {
-            return Err(Error::Shutdown);
-        }
-        Ok(())
     }
 
     fn is_connected(&self) -> bool {

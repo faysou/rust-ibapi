@@ -22,7 +22,7 @@ use crate::transport::common::{lock, read_lock, record_commission, write_lock, L
 use crate::transport::{Admit, BoundState, BufferBound, ReplySkip, RoutedItem, SharedCounts, SharedTicket, UnansweredReplies};
 use crate::Error;
 
-use super::io::AccountAdmission;
+use super::io::WriteAdmission;
 
 pub(super) type BroadcastSender = broadcast::Sender<RoutedItem>;
 
@@ -522,7 +522,7 @@ impl SharedChannels {
         &self,
         message_type: OutgoingMessages,
         account: Option<&AccountId>,
-        admission: Option<&AccountAdmission>,
+        admission: Option<&WriteAdmission>,
         started: &AtomicBool,
         write: impl FnOnce(bool) -> F,
     ) -> Result<(broadcast::Receiver<RoutedItem>, SharedTicket, SharedReplySkip), Error> {
@@ -530,7 +530,7 @@ impl SharedChannels {
         let mut counts = if let Some(admission) = admission {
             tokio::select! {
                 biased;
-                () = admission.cancelled() => return Err(Error::Cancelled),
+                error = admission.stopped() => return Err(error),
                 counts = counts.lock() => counts,
             }
         } else {

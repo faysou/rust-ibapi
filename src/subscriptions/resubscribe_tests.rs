@@ -1080,7 +1080,7 @@ mod step_table {
     const OUTAGE_STREAMS: &str = "market-data.md#streams-across-an-internet-outage";
     const RESTART: &str = "protocol.md#tws-restart-and-reconnect";
     const TERMINAL_ERRORS: &str = "protocol.md#cancel-after-a-request-bound-terminal-error";
-    const ADVISORY_10089: &str = "protocol.md#10089-ends-the-request-without-an-end-marker";
+    const DATA_TYPE_NOTICES: &str = "market-data.md#market-data-type-and-permission-notices";
     const WHAT_TO_SHOW_10299: &str = "market-data.md#10299-whattoshow-substitution";
     const POSITIONS_2151: &str = "accounts.md#a-positions-request-during-an-internet-outage-gets-2151-then-nothing";
     const OUTAGE: &str = "protocol.md#internet-outage-notices-and-timing";
@@ -1094,8 +1094,7 @@ mod step_table {
     const STREAM_CODES: &[(i32, Reply, &[&str])] = &[
         (165, Reply::Notice, &[OUTAGE_STREAMS]),
         (2151, Reply::Notice, &[POSITIONS_2151]),
-        (10089, Reply::Notice, &[ADVISORY_10089]),
-        (10167, Reply::Notice, &[ADVISORY_10089]),
+        (10167, Reply::Notice, &[DATA_TYPE_NOTICES]),
         (10197, Reply::Notice, &[OUTAGE_STREAMS]),
         (10299, Reply::Notice, &[WHAT_TO_SHOW_10299]),
         (162, Reply::Error, &[TERMINAL_ERRORS]),
@@ -1104,6 +1103,7 @@ mod step_table {
         (354, Reply::Error, &[TERMINAL_ERRORS]),
         (420, Reply::Error, &[TERMINAL_ERRORS]),
         (2151, Reply::Error, &[POSITIONS_2151]),
+        (10089, Reply::Error, &[DATA_TYPE_NOTICES]),
         (10092, Reply::Error, &[TERMINAL_ERRORS]),
         (10168, Reply::Error, &[TERMINAL_ERRORS]),
         (10189, Reply::Error, &[TERMINAL_ERRORS]),
