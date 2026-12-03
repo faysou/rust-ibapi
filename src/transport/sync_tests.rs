@@ -734,7 +734,7 @@ fn request_during_disconnect_raises_error() -> Result<(), Error> {
         Err(_) => {
             connection.socket.reconnect()?;
             connection.handshake()?;
-            connection.write_message(&packet)?;
+            connection.write_message(&packet, None)?;
             connection.start_api()?;
             connection.receive_account_info()?;
         }
@@ -819,6 +819,34 @@ fn make_bus() -> (MemoryStream, Arc<TcpMessageBus<MemoryStream>>) {
     connection.set_server_version_for_test(crate::server_versions::PROTOBUF_REST_MESSAGES_3);
     let bus = Arc::new(TcpMessageBus::new(connection));
     (stream, bus)
+}
+
+#[test]
+fn contract_details_deadline_refuses_rate_limited_send() {
+    let (stream, bus) = make_bus();
+    let limiter = RateLimiter::per_second(1);
+    assert_eq!(limiter.reserve(Instant::now(), false), Duration::ZERO);
+    let reservation = limiter.reserved_until();
+    bus.set_rate_limiter(limiter.clone());
+    let client = Client::stubbed(bus, crate::server_versions::CANCEL_CONTRACT_DATA).with_one_shot_timeout(Duration::from_millis(10));
+
+    let error = client.contract_details(&Contract::stock("AAPL").build()).fetch().unwrap_err();
+
+    assert!(matches!(error, Error::Timeout), "got {error:?}");
+    assert!(stream.captured().is_empty(), "the rate-limited request must never reach the socket");
+    assert_eq!(limiter.reserved_until(), reservation);
+}
+
+#[test]
+fn contract_details_deadline_prevents_an_expired_socket_write() {
+    let (socket, peer, _listener) = tcp_socket_pair();
+    peer.set_nonblocking(true).unwrap();
+
+    let error = socket.write_all_before(b"too late", Instant::now()).unwrap_err();
+    let receive_error = peer.peek(&mut [0]).unwrap_err();
+
+    assert!(matches!(error, Error::Timeout), "got {error:?}");
+    assert_eq!(receive_error.kind(), ErrorKind::WouldBlock);
 }
 
 const TICK: Duration = Duration::from_millis(100);
@@ -4453,7 +4481,7 @@ fn route(stream: &MemoryStream, bus: &TcpMessageBus<MemoryStream>, frames: usize
 #[test]
 fn bounded_request_fails_after_limit_unread() -> Result<(), Error> {
     let (stream, bus) = make_bus();
-    let sub = bus.send_request_capped(RequestId::nth(100), &[], Some(bound(2)))?;
+    let sub = bus.send_request_capped(RequestId::nth(100), &[], Some(bound(2)), None)?;
 
     route(&stream, &bus, 4, RequestId::nth(100))?;
 
@@ -4467,7 +4495,7 @@ fn bounded_request_fails_after_limit_unread() -> Result<(), Error> {
 #[test]
 fn bounded_request_counts_unread_not_total() -> Result<(), Error> {
     let (stream, bus) = make_bus();
-    let sub = bus.send_request_capped(RequestId::nth(100), &[], Some(bound(2)))?;
+    let sub = bus.send_request_capped(RequestId::nth(100), &[], Some(bound(2)), None)?;
 
     for _ in 0..6 {
         route(&stream, &bus, 1, RequestId::nth(100))?;
@@ -4479,8 +4507,8 @@ fn bounded_request_counts_unread_not_total() -> Result<(), Error> {
 #[test]
 fn reset_skips_overflowed_route() -> Result<(), Error> {
     let (stream, bus) = make_bus();
-    let overflowed = bus.send_request_capped(RequestId::nth(100), &[], Some(bound(1)))?;
-    let at_limit = bus.send_request_capped(RequestId::nth(200), &[], Some(bound(1)))?;
+    let overflowed = bus.send_request_capped(RequestId::nth(100), &[], Some(bound(1)), None)?;
+    let at_limit = bus.send_request_capped(RequestId::nth(200), &[], Some(bound(1)), None)?;
 
     route(&stream, &bus, 2, RequestId::nth(100))?;
     route(&stream, &bus, 1, RequestId::nth(200))?;
@@ -4502,7 +4530,7 @@ fn overflowed_subscription_cancels_on_drop() -> Result<(), Error> {
     use crate::subscriptions::DecoderContext;
 
     let (stream, bus) = make_bus();
-    let internal = bus.send_request_capped(CONTRACT_REQUEST_ID, &[], Some(bound(1)))?;
+    let internal = bus.send_request_capped(CONTRACT_REQUEST_ID, &[], Some(bound(1)), None)?;
     let subscription: Subscription<ContractDetails> =
         Subscription::new(bus.clone(), internal, DecoderContext::new(crate::server_versions::CANCEL_CONTRACT_DATA));
 
@@ -4537,7 +4565,7 @@ fn bounded_historical_route_delivers_the_bars_after_10299() -> Result<(), Error>
     let context = DecoderContext::new(crate::server_versions::PROTOBUF_HISTORICAL_DATA);
     let (stream, bus) = make_bus();
     let bound = BufferBound::for_stream::<HistoricalDataFrame>(Some(4), context)?;
-    let internal = bus.send_request_capped(request_id, &[], bound)?;
+    let internal = bus.send_request_capped(request_id, &[], bound, None)?;
     let subscription: Subscription<HistoricalDataFrame> = Subscription::new(bus.clone(), internal, context);
 
     for frame in helpers::substituted_bar_frames(request_id.raw()) {
@@ -4609,7 +4637,7 @@ fn bounded_request_end_marker_at_limit_still_ends() -> Result<(), Error> {
     // A result exactly `limit` rows long, read late: the end marker gets
     // through past the cap, so the stream ends normally.
     let (stream, bus) = make_bus();
-    let sub = bus.send_request_capped(CONTRACT_REQUEST_ID, &[], Some(bound(1)))?;
+    let sub = bus.send_request_capped(CONTRACT_REQUEST_ID, &[], Some(bound(1)), None)?;
 
     for frame in [contract_row(1), contract_end(), contract_row(2)] {
         stream.push_inbound(frame);
@@ -5729,7 +5757,7 @@ fn write_from_an_ended_session_is_refused_unsent() {
     let session = bus.session_generation();
     bus.reset();
 
-    let refused = bus.write_in_session(session, MARKER);
+    let refused = bus.write_in_session(session, MARKER, None);
 
     assert!(matches!(refused, Err(Error::Reconnecting)), "got {refused:?}");
     assert!(refused.is_err_and(|e| e.is_unsent()), "a refusal before the write must read as unsent");
