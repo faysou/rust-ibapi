@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::common::stream_decoders::{ImpliedVolatilityRequest, OptionPriceRequest};
 use super::common::{decoders, encoders, front_month};
 use super::*;
@@ -16,7 +18,8 @@ impl Client {
     ///
     /// Returns a [ContractDetailsBuilder]. Its terminals:
     /// - [`fetch`](ContractDetailsBuilder::fetch) collects every row, waiting for TWS's end marker
-    ///   with no time bound.
+    ///   with no time bound unless
+    ///   [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout) is set.
     /// - [`subscribe`](ContractDetailsBuilder::subscribe) returns a subscription to read rows as
     ///   they arrive or stop reading early. Dropping it before the end sends TWS's native cancel
     ///   (server 215+); rows TWS sends after that are discarded.
@@ -395,9 +398,10 @@ pub(in crate::contracts) fn contract_details(
     contract: &Contract,
     request_id: RequestId,
     buffer_limit: Option<usize>,
+    deadline: Option<Instant>,
 ) -> Result<Subscription<ContractDetails>, Error> {
     let packet = encoders::encode_request_contract_data(request_id.raw(), contract)?;
-    client.request_with_id(request_id).send_capped(packet, buffer_limit)
+    client.request_with_id(request_id).send_capped_before(packet, buffer_limit, deadline)
 }
 
 /// Request an underlying's option chain. Reached through
