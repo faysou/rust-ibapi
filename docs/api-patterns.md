@@ -512,6 +512,22 @@ match client.market_data(contract).subscribe() {
 }
 ```
 
+The automatic reconnect does not cover the first connect. A client that may start while TWS is
+restarting (a scheduled restart, a supervisor bringing both up) can let the builder retry it:
+
+```rust
+let client = Client::builder()
+    .address("127.0.0.1:7497")
+    .client_id(100)
+    // Retries a refused port, a handshake TWS resets, and any failure after notice 10141 (the
+    // paper disclaimer, sent while a paper TWS restarts), paced like the reconnect, starting
+    // attempts for up to 60 s. A refused port looks the same when TWS is not running or its API
+    // is disabled. A handshake TWS closes without a 10141, and a client id in use, fail at once.
+    // If the budget ends after a 10141, the error is that notice: accept the disclaimer in TWS.
+    .connect_retry_for(Duration::from_secs(60))
+    .connect()?;
+```
+
 ### Subscription Errors
 ```rust
 for result in subscription {
@@ -587,6 +603,43 @@ this stream; watch `notice_stream` for those codes and run the same reconciliati
 
 The `order_update_stream` rustdoc lists the full recovery steps, including the
 client-id filter and idempotent updates.
+
+### TWS Link State
+
+`client.link_state()` returns what TWS has reported about its link to IB and the data farms: a
+`LinkState` (in `ibapi::notices`) with `tws` (`TwsLink::Up`, `Lost { since }` or
+`Unknown { since }`), the last status of each farm this session, and counters of 1101 and 1102
+(`epoch`), 1101 (`data_losses`) and transport sessions ended (`session`). The client applies each
+global notice before the notice stream delivers it, so read the state on the notices you care about
+rather than keeping your own copy. It already includes the event in hand, and may include later
+ones.
+
+```rust
+let mut learned_at = None;
+for _event in client.notice_stream().iter() {
+    let link = client.link_state();
+    // Drop conclusions from an earlier session or epoch. `epoch` alone misses a socket that
+    // dropped during an outage that then ended before the new session saw a 1101 or 1102.
+    if learned_at.is_some_and(|key| key != (link.session, link.epoch)) {
+        forget_refusals();
+    }
+    learned_at = Some((link.session, link.epoch));
+    match link.tws {
+        // 1100 (or, for a session that connected during the outage, 2110) seen, no 1101 or
+        // 1102 since: TWS holds new requests or rejects them with 200.
+        TwsLink::Lost { since } => pause_new_requests(since),
+        // Nothing reported since the session began, which is how a healthy session looks.
+        // How long to distrust it is your choice.
+        TwsLink::Unknown { .. } => {}
+        TwsLink::Up => resume_requests(),
+        _ => {}
+    }
+}
+```
+
+Each transition cites a live observation in `docs/wire-facts/`, or names the probe it waits on in
+`docs/block-issues.md`; [State machines](state-machines.md#link-state) lists them. A notice the
+state does not expect is logged at `warn` as `spec gap: link state: ...`.
 
 ## Common Patterns
 

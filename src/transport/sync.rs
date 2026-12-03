@@ -22,6 +22,7 @@ use crate::connection::sync::Connection;
 
 use super::account_snapshot::AccountSnapshot;
 use super::common::{lock, log_orphan, report_unroutable_frame, validate_frame_length, write_lock, Lease, LeaseRef, LiveExecutions};
+use super::link_state::{LinkState, LinkWatch};
 use super::order_taps::{NewTap, OrderTaps};
 use super::rate_limiter::RateLimiter;
 use super::raw_capture::RawFrameTap;
@@ -379,6 +380,8 @@ impl SharedChannels {
 pub(crate) struct NoticeBroadcaster {
     /// `None` once closed.
     senders: Mutex<Option<Vec<Sender<NoticeEvent>>>>,
+    /// Fed every TWS notice before the fan-out; told of a transport drop by the bus.
+    pub(crate) link: LinkWatch,
 }
 
 impl super::common::NoticeSink for NoticeBroadcaster {
@@ -391,6 +394,7 @@ impl NoticeBroadcaster {
     pub(crate) fn new() -> Self {
         Self {
             senders: Mutex::new(Some(Vec::new())),
+            link: LinkWatch::default(),
         }
     }
 
@@ -406,6 +410,9 @@ impl NoticeBroadcaster {
 
     pub(crate) fn broadcast(&self, event: impl Into<NoticeEvent>) {
         let event = event.into();
+        if let NoticeEvent::Notice(notice) = &event {
+            self.link.observe(notice);
+        }
         if let Some(senders) = lock(&self.senders).as_mut() {
             senders.retain(|s| {
                 let sent = s.send(event.clone()).is_ok();
@@ -632,6 +639,7 @@ impl<S: Stream> TcpMessageBus<S> {
         self.requested_executions.clear();
         self.live_executions.clear();
         self.order_taps.reset();
+        self.connection.notice_broadcaster.link.transport_lost();
     }
 
     // The three cleanup handlers below remove a registration only when it
@@ -1246,6 +1254,10 @@ impl<S: Stream> MessageBus for TcpMessageBus<S> {
 
     fn session_generation(&self) -> u64 {
         self.session_generation.load(Ordering::Acquire)
+    }
+
+    fn link_state(&self) -> LinkState {
+        self.connection.notice_broadcaster.link.state()
     }
 }
 
