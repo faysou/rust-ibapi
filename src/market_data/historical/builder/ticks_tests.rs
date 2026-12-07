@@ -944,7 +944,7 @@ mod async_between_tests {
             .await
             .expect_err("between succeeded");
 
-        assert_eq!(prices(&error.ticks), vec![7_100.375, 7_100.625]);
+        assert_eq!(prices(&error.ticks), vec![7_100.125, 7_100.375, 7_100.625]);
         assert_eq!(error.from, Some(datetime!(2026-11-23 09:17:00 UTC)));
         assert_tws_error_message(error.error, 162, "pacing violation");
         assert_request_ends(&bus, &contract, &[datetime!(2026-11-23 09:17:02 UTC), datetime!(2026-11-23 09:17:00 UTC)]);
@@ -990,7 +990,7 @@ mod async_between_tests {
         tokio::task::yield_now().await;
 
         assert!(matches!(error.error, crate::Error::Timeout), "got {:?}", error.error);
-        assert_eq!(prices(&error.ticks), vec![7_100.375, 7_100.625]);
+        assert_eq!(prices(&error.ticks), vec![7_100.125, 7_100.375, 7_100.625]);
         assert_eq!(error.from, Some(datetime!(2026-11-23 09:17:00 UTC)));
         assert_request_ends(&bus, &contract, &[datetime!(2026-11-23 09:17:02 UTC), datetime!(2026-11-23 09:17:00 UTC)]);
         assert_eq!(count_proto_msgs(&bus.request_messages(), OutgoingMessages::CancelHistoricalTicks), 1);
@@ -1126,7 +1126,7 @@ mod async_between_tests {
             .await
             .expect_err("latest succeeded");
 
-        assert_eq!(prices(&error.ticks), vec![7_100.375, 7_100.625]);
+        assert_eq!(prices(&error.ticks), vec![7_100.125, 7_100.375, 7_100.625]);
         assert_eq!(error.from, Some(datetime!(2026-11-23 09:17:00 UTC)));
         assert_tws_error_message(error.error, 162, "pacing violation");
         assert_request_ends(&bus, &contract, &[datetime!(2026-11-23 09:17:02 UTC), datetime!(2026-11-23 09:17:00 UTC)]);
