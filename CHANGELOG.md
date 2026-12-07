@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request can no longer mistake those ticks for the start of the requested range.
 - A failed quote boundary re-fetch retains the ticks already received for that
   second in `TicksBetweenError`. The `from` field still marks the first complete second.
+- Historical trade, bid/ask, and midpoint requests return `Error::HistoricalTicks`
+  with the decoded rows when a page fails before its end marker. Both clients
+  retain the original request error.
 
 ## [6.2.0] - 2026-12-05
 
