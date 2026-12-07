@@ -201,8 +201,8 @@ fn quote_page_holding_only_a_partial_second_keeps_it() {
 }
 
 #[test]
-fn failure_keeps_the_complete_seconds_fetched() {
-    let mut pages = TickPages::new(Some(datetime!(2026-11-23 09:00:00 UTC)), datetime!(2026-11-23 09:17:02 UTC), None).unwrap();
+fn failure_keeps_only_ticks_in_range() {
+    let mut pages = TickPages::new(Some(datetime!(2026-11-23 09:16:59.5 UTC)), datetime!(2026-11-23 09:17:02 UTC), None).unwrap();
     let more = pages.push(vec![
         quote(datetime!(2026-11-23 09:16:59 UTC), 1.0),
         quote(datetime!(2026-11-23 09:17:00 UTC), 2.0),
@@ -213,7 +213,7 @@ fn failure_keeps_the_complete_seconds_fetched() {
     let error = pages.fail(Error::ConnectionReset);
 
     assert!(matches!(error.error, Error::ConnectionReset), "got {:?}", error.error);
-    // The partial earliest second, 09:16:59, is not kept
+    // The partial tick at 09:16:59 predates the requested start
     assert_eq!(bids(&error.ticks), vec![2.0, 3.0]);
     assert_eq!(error.from, Some(datetime!(2026-11-23 09:17:00 UTC)));
 }
@@ -387,4 +387,20 @@ fn check_bounded_quote_page_with_invalid_time(invalid_time: Option<i64>) {
         "wire time {invalid_time:?} cannot prove the page reached {start}"
     );
     assert_eq!(pages.request_end(), latest_quote);
+}
+
+#[test]
+fn failed_quote_boundary_refetch_keeps_observed_partial_second() {
+    let mut pages = TickPages::new(Some(datetime!(2026-11-23 09:15:00 UTC)), datetime!(2026-11-23 09:17:02 UTC), None).unwrap();
+    let step = pages.push(vec![
+        quote(datetime!(2026-11-23 09:16:59 UTC), 100.0),
+        quote(datetime!(2026-11-23 09:17:00 UTC), 101.0),
+        quote(datetime!(2026-11-23 09:17:01 UTC), 102.0),
+    ]);
+    assert_eq!(step, ControlFlow::Continue(()));
+    assert_eq!(pages.request_end(), datetime!(2026-11-23 09:17:00 UTC));
+    let error = pages.fail(Error::Timeout);
+    assert!(matches!(error.error, Error::Timeout));
+    assert_eq!(error.from, Some(datetime!(2026-11-23 09:17:00 UTC)));
+    assert_eq!(bids(&error.ticks), vec![100.0, 101.0, 102.0]);
 }

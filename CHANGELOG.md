@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   report for the same execution, on both the sync and async clients.
 - Historical tick requests fail on absent or out-of-range timestamps. A bounded
   request can no longer mistake those ticks for the start of the requested range.
+- A failed quote boundary re-fetch retains the ticks already received for that
+  second in `TicksBetweenError`. The `from` field still marks the first complete second.
 
 ## [6.2.0] - 2026-12-05
 
