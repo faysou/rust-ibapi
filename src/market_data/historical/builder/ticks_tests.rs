@@ -1039,6 +1039,10 @@ mod async_between_tests {
             error.ticks,
             [
                 TickMidpoint {
+                    time: datetime!(2026-11-23 09:16:59 UTC),
+                    price: 7_100.125,
+                },
+                TickMidpoint {
                     time: datetime!(2026-11-23 09:17:00 UTC),
                     price: 7_100.375,
                 },
@@ -1072,7 +1076,7 @@ mod async_between_tests {
             .expect_err("the last page never finishes");
 
         assert!(matches!(error.error, Error::Timeout), "{error:?}");
-        assert_eq!(prices(&error.ticks), [7_100.375, 7_100.625]);
+        assert_eq!(prices(&error.ticks), [7_100.125, 7_100.375, 7_100.625]);
         assert_eq!(error.from, Some(datetime!(2026-11-23 09:17:00 UTC)));
         assert_request_ends(&bus, &contract, &[datetime!(2026-11-23 09:17:02 UTC), datetime!(2026-11-23 09:17:00 UTC)]);
     }
