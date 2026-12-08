@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Paged historical tick requests can set a request-wide timeout and keep the
   ticks received before it expires on either client.
 
+- `Client::resubscribing_with_interruptions` yields the TWS notice 10182 and its request's
+  socket generation before reopening a keep-up-to-date historical bar subscription. Available
+  on the async and blocking clients.
+
 ### Fixed
 
 - Live order streams deliver a confirmed commission report that follows a `-1.0`
