@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Contract details can expose the last-trade zone from TWS through
   `fetch_with_last_trade_zone` and `subscribe_with_last_trade_zone` on both clients.
 
+- `Client::peek_next_order_id()` reads the next order ID on both clients without
+  reserving it. The value includes server floor increases the client has processed.
+
 ### Fixed
 
 - Live order streams deliver a confirmed commission report that follows a `-1.0`
