@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Client::peek_next_order_id()` reads the next order ID on both clients without
   reserving it. The value includes server floor increases the client has processed.
 
+- Paged historical tick requests can set a request-wide timeout and keep the
+  ticks received before it expires on either client.
+
 ### Fixed
 
 - Live order streams deliver a confirmed commission report that follows a `-1.0`
