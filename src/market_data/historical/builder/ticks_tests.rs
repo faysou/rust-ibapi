@@ -1017,7 +1017,7 @@ mod async_between_tests {
             .expect_err("between succeeded");
 
         assert!(matches!(error.error, Error::Parse { field: Some("time"), .. }), "got {:?}", error.error);
-        assert_eq!(prices(&error.ticks), vec![7_100.375, 7_100.625]);
+        assert_eq!(prices(&error.ticks), vec![7_100.125, 7_100.375, 7_100.625]);
         assert_eq!(error.from, Some(datetime!(2026-11-23 09:17:00 UTC)));
         assert_request_ends(&bus, &contract, &[datetime!(2026-11-23 09:17:02 UTC), datetime!(2026-11-23 09:17:00 UTC)]);
     }
