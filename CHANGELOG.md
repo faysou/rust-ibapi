@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Client::in_session(expected_session)` restricts open orders, all open orders,
   completed orders, and execution queries to the selected socket on both clients.
   A socket mismatch returns `Error::Reconnecting` before the request is written.
+- Paged historical tick requests can set a request-wide timeout and keep the
+  ticks received before it expires on either client.
 
 ### Changed
 
